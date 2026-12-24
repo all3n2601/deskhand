@@ -9,8 +9,9 @@ deskhand-core = { path = "../core" }
 # zbus 6 dropped the blocking API this crate uses; stay on 5 until the backend moves to async.
 zbus = "5"
 # The X11 protocol in pure Rust (no libxcb): `_NET_ACTIVE_WINDOW` reads and requests for the focus watch, and the
-# server's idle counter (MIT-SCREEN-SAVER). Only the extension this crate uses is switched on.
-x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
+# server's idle counter (MIT-SCREEN-SAVER), a window's SHAPE region (what a window picture must not reach past), and X-Resource
+# (which process a window's X client really is, not what the window says). Only the extensions this crate uses are switched on.
+x11rb = { version = "0.13", default-features = false, features = ["screensaver", "shape", "res"] }
 
 [features]
 # Exposes `model::mock`, the in-memory accessibility tree, to the conformance suite. Not for production.

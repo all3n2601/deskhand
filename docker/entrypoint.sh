@@ -26,9 +26,10 @@ if [ "$#" -gt 0 ]; then shift; fi
 FIXTURE_APP=deskhand-fixture
 ALLOW=${DESKHAND_SANDBOX_ALLOW:-$FIXTURE_APP}
 SCREEN=${DESKHAND_SANDBOX_SCREEN:-1280x800x24}
-# The smoke test needs two more windows (one with a "Delete" button, one that policy must hide), so in that mode
-# the first of them is allowed as well. That is the only difference from the default policy.
-if [ "$MODE" = smoke ]; then ALLOW="$ALLOW,smoke-risky"; fi
+# The smoke test opens more windows: one with a "Delete" button, one with large text for OCR, the GTK4 fixture (a second
+# toolkit), and one that policy must hide. In that mode the first three are allowed as well. That is the only difference
+# from the default policy.
+if [ "$MODE" = smoke ]; then ALLOW="$ALLOW,smoke-risky,smoke-ocr,deskhand-fixture-gtk4"; fi
 
 wait_for() { # description, tries, command...  (a try is 0.25 s)
   local what=$1 tries=$2; shift 2
@@ -42,6 +43,13 @@ wait_for() { # description, tries, command...  (a try is 0.25 s)
 
 start_desktop() {
   mkdir -p "$HOME"
+  # No blinking text cursor: a picture of a window then changes only when the window does (an agent comparing two
+  # screenshots, and the smoke test, rely on that). In $HOME, which is under /tmp.
+  local v
+  for v in gtk-3.0 gtk-4.0; do
+    mkdir -p "$HOME/.config/$v"
+    printf '[Settings]\ngtk-cursor-blink=false\n' >"$HOME/.config/$v/settings.ini"
+  done
   mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
   mkdir -p /tmp/.X11-unix
   chmod 1777 /tmp/.X11-unix 2>/dev/null || true

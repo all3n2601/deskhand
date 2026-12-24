@@ -70,7 +70,9 @@ impl A11y for Toggling {
     fn app_pid(&self, app: &El) -> Option<u32> { self.0.app_pid(app) }
     fn activate_pid(&self, pid: u32) -> Result<(), ErrorCode> { self.0.activate_pid(pid) }
     fn launch_entry(&self, id: &str) -> Result<(), ErrorCode> { self.0.launch_entry(id) }
-    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> { self.0.ocr_provider() }
+    fn x_capture(&self, window: u32, area: deskhand_core::Bounds) -> Result<deskhand_platform_linux::model::Picture, ErrorCode> { self.0.x_capture(window, area) }
+    fn capture_detail(&self) -> Option<String> { self.0.capture_detail() }
+    fn ocr_recognizer(&self) -> Option<std::sync::Arc<dyn deskhand_core::ocr::shot::Recognizer>> { self.0.ocr_recognizer() }
     fn sleep(&self, d: Duration) { self.0.sleep(d) }
 }
 
@@ -145,12 +147,13 @@ fn caps(x11: bool) -> Caps {
         window_fullscreen: x11,
         window_raise_needs_front: x11,
         focus_watch: x11, // an X11 session reads _NET_ACTIVE_WINDOW; Wayland has no focus watch, on purpose
-        ocr: Ocr::NeedsWindowCapture, // tesseract is the recogniser; Linux has no picture of a window to give it yet
+        // tesseract over a GetImage picture of the window on X11 (R2.5); Wayland lets no program picture another's window
+        ocr: if x11 { Ocr::Reads } else { Ocr::NeedsWindowCapture },
     }
 }
 
 fn subject(opts: Opts, session: Session) -> Box<dyn Subject> {
-    Rig::boxed_with_late_front(
+    Rig::boxed_with_screen(
         engine(fixture(opts.lossy_writes, session, !opts.ocr_engine_missing), &opts),
         |p| {
             let mut items = p.a11y.0.items.lock().unwrap();
@@ -184,6 +187,8 @@ fn subject(opts: Opts, session: Session) -> Box<dyn Subject> {
             });
             true
         },
+        // what the recogniser finds in the picture of the window (at the screen's corner, so a pixel there is a screen point)
+        |p, words| *p.a11y.0.screen.lock().unwrap() = words.iter().map(|(t, c, x, y, w, h)| ((*t).to_string(), *c, *x, *y, *w, *h)).collect(),
     )
 }
 

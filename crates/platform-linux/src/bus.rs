@@ -143,6 +143,9 @@ pub struct Bus {
     cache_conn: std::sync::OnceLock<Connection>,
 }
 
+/// A window id, the process the server says owns it, and where it is: `(x, y, w, h)`.
+type SeenKey = (u32, Option<u32>, (i32, i32, i32, i32));
+
 /// The X side of the focus watch (R5.2): one connection to the display, made on first use, and the time this process last sent
 /// input of its own. Kept apart from the accessibility bus so reading the front does not depend on it.
 #[derive(Default)]
@@ -151,7 +154,23 @@ pub struct XState {
     /// When this process last sent input of its own (XTEST, through `send_chord`): the X server's idle counter cannot tell it
     /// from the person's.
     own_input: Mutex<Option<std::time::Instant>>,
+    /// When this process first saw each window it was asked to picture (see `capture`).
+    /// Keyed by the window, the process the server says owns it and where it is, so a window id reused by another client, or a
+    /// window moved or resized, starts its wait again.
+    first_seen: Mutex<HashMap<SeenKey, std::time::Instant>>,
+    /// Why the last capture was refused, beyond its code (taken by `take_capture_detail`).
+    capture_detail: Mutex<Option<&'static str>>,
 }
+
+/// How long a window this process has not pictured before is given to paint itself first (see `XState::capture`).
+pub const NEW_WINDOW_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long the app is given to answer the repaint request before its pixels are read.
+pub const REPAINT_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+/// How many windows' first sighting is remembered before the record starts over.
+const FIRST_SEEN_MAX: usize = 4096;
+
+/// How much longer to wait before picturing a window first seen `age` ago (nothing once it has had `NEW_WINDOW_SETTLE`).
+pub(crate) fn settle_wait(age: std::time::Duration) -> std::time::Duration { NEW_WINDOW_SETTLE.saturating_sub(age) }
 
 #[derive(Default)]
 struct XSlot {
@@ -211,6 +230,37 @@ impl XState {
     pub fn x_window_write(&self, window: u32, op: &deskhand_core::WindowOp) -> Result<(), ErrorCode> {
         self.with_x(|x| x.window_op(window, op)).ok_or(ErrorCode::Unavailable)
     }
+
+    /// The pixels of `area` on the screen (see `X11::capture`). A failed connection is dropped like any other.
+    // NOT verified outside CI: exercised only by the `docker-sandbox` job's smoke test (docker/smoke.sh), on Xvfb.
+    ///
+    /// Pixels the window has not painted yet are whatever was on the screen there before (X keeps no picture of a window
+    /// without a compositing manager, and a toolkit window has no background of its own): right after it is mapped, or right
+    /// after another window over it went away, they can be another app's. Two things make that unlikely, neither makes it
+    /// impossible: a window this process has not pictured before (by id, owner and place: one moved, resized or now another client's counts as new) is given `NEW_WINDOW_SETTLE` from its first sighting, and
+    /// every capture first asks the window to paint itself again (`X11::request_repaint`) and waits `REPAINT_WAIT`. An app
+    /// that does not paint in that time (hung, slow) can still show stale pixels.
+    pub fn capture(&self, window: u32, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+        let owner = self.with_x(|x| x.client_pid(window)).flatten();
+        let key = (window, owner, (area.x, area.y, area.w, area.h));
+        let age = {
+            let mut seen = self.first_seen.lock().unwrap_or_else(|p| p.into_inner());
+            if seen.len() >= FIRST_SEEN_MAX && !seen.contains_key(&key) { seen.clear(); }
+            seen.entry(key).or_insert_with(std::time::Instant::now).elapsed()
+        };
+        std::thread::sleep(settle_wait(age));
+        if self.with_x(|x| x.request_repaint(window)).is_none() { return Err(ErrorCode::Unavailable); }
+        std::thread::sleep(REPAINT_WAIT);
+        let r = self.with_x(|x| {
+            let r = x.capture(window, area);
+            *self.capture_detail.lock().unwrap_or_else(|p| p.into_inner()) = x.take_refusal();
+            match r { Err(ErrorCode::Unavailable) => Err(()), r => Ok(r) }
+        });
+        let (bounds, w, h, bgra) = r.unwrap_or(Err(ErrorCode::Unavailable))?;
+        Ok(crate::model::Picture { bounds, width: u32::from(w), height: u32::from(h), bgra })
+    }
+
+    pub fn take_capture_detail(&self) -> Option<&'static str> { self.capture_detail.lock().unwrap_or_else(|p| p.into_inner()).take() }
 
     fn note_own_input(&self) { *self.own_input.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now()); }
 }
@@ -697,9 +747,14 @@ impl A11y for LazyBus {
     fn process_name(&self, app: &El) -> Option<String> { self.bus().ok()?.process_name(app) }
     fn entry_info(&self, id: &str) -> Option<EntryInfo> { read_entry(id) }
     fn unavailable_detail(&self, _app: &str) -> Option<String> { take_unavailable_detail() }
-    fn ocr_provider(&self) -> Option<Box<dyn deskhand_core::PixelProvider>> {
-        // tesseract if it is installed, with the window capture Linux has (none yet): see `ocr`
-        Some(Box::new(deskhand_core::ocr::shot::ShotOcr::new(Arc::new(crate::ocr::NoWindowCapture), Arc::new(crate::ocr::Tesseract::on_path()))))
+    fn x_capture(&self, window: u32, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
+        if self.session() != Session::X11 { return Err(ErrorCode::Unsupported); }
+        self.x.capture(window, area)
+    }
+    fn capture_detail(&self) -> Option<String> { self.x.take_capture_detail().map(str::to_string) }
+    fn ocr_recognizer(&self) -> Option<Arc<dyn deskhand_core::ocr::shot::Recognizer>> {
+        // tesseract if it is installed (it says what to install if not), over the window picture `x_capture` takes: see `ocr`
+        Some(Arc::new(crate::ocr::Tesseract::on_path()))
     }
     fn empty_tree_cause(&self, app: &str) -> Option<deskhand_core::EmptyTreeCause> {
         let enabled = Connection::session().ok().and_then(|s| A11yStatusProxyBlocking::new(&s).ok()).and_then(|p| p.is_enabled().ok());
@@ -741,5 +796,19 @@ mod tests {
         assert_eq!(k("org.a11y.atspi.Event.Object", "StateChanged", "focused"), "object:state-changed:focused");
         assert_eq!(k("org.a11y.atspi.Event.Object", "PropertyChange", "accessible-name"), "object:property-change:accessible-name");
         assert_eq!(k("org.a11y.atspi.Event.Window", "Create", ""), "window:create");
+    }
+}
+
+#[cfg(test)]
+mod capture_settle_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_window_seen_for_the_first_time_is_given_time_to_paint_and_an_old_one_none() {
+        assert_eq!(settle_wait(Duration::ZERO), NEW_WINDOW_SETTLE);
+        assert_eq!(settle_wait(Duration::from_millis(100)), NEW_WINDOW_SETTLE - Duration::from_millis(100));
+        assert_eq!(settle_wait(NEW_WINDOW_SETTLE), Duration::ZERO);
+        assert_eq!(settle_wait(Duration::from_secs(60)), Duration::ZERO);
     }
 }

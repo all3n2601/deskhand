@@ -129,6 +129,12 @@ jobs:
           persist-credentials: false
       - name: Build the image
         run: docker build -f docker/Dockerfile -t deskhand-sandbox:ci .
+      - name: Image size
+        # what Docker reports (on a containerd image store this can be the compressed size), and the uncompressed layers
+        run: |
+          docker image inspect deskhand-sandbox:ci --format '{{.Size}}' | awk '{ printf "docker image inspect: %.0f MB\n", $1 / 1000000 }'
+          docker save deskhand-sandbox:ci | wc -c | awk '{ printf "docker save (uncompressed layers): %.0f MB\n", $1 / 1000000 }'
+      # Screenshots, OCR, press_key and the GTK4 fixture are checked here too (docker/mcp_smoke.py), with the same flags.
       - name: Smoke test inside the container
         run: |
           docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \

@@ -15,9 +15,10 @@
 //! Change events come from AT-SPI signals; the frontmost app is whichever has a window in the ACTIVE
 //! state (which needs a window manager). The focus watch (`focus`, R5.2) is X11 only: it reads
 //! `_NET_ACTIVE_WINDOW` through `x11` and asks the window manager for the old window when an action took the front;
-//! a Wayland session has none, on purpose. Not built yet: screenshots.
-//! - `ocr` (R2.6): text from a window's pixels with the optional `tesseract` program. The recogniser works; the picture of
-//!   the window it needs does not exist yet (no screenshots), so `ocr` says `unsupported` with that reason.
+//! a Wayland session has none, on purpose.
+//! - `shot` (R2.5): `screenshot` of an app's window on X11, read from the screen with `GetImage` (`x11`); Wayland says
+//!   `unsupported`. Zoom is not built here.
+//! - `ocr` (R2.6): text from a window's pixels with the optional `tesseract` program, over the picture `shot` takes.
 mod act;
 pub mod bus;
 pub mod focus;
@@ -25,6 +26,7 @@ pub mod input;
 pub mod model;
 pub mod ocr;
 pub mod roles;
+mod shot;
 mod window;
 mod x11;
 

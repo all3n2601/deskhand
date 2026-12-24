@@ -28,18 +28,24 @@ FROM ${DEBIAN_IMAGE}
 # published from this repository, so this is only a label until someone publishes an image.
 LABEL io.modelcontextprotocol.server.name="io.github.all3n2601/deskhand" \
       org.opencontainers.image.title="deskhand sandbox" \
-      org.opencontainers.image.description="deskhand with a virtual X display, a window manager, D-Bus, AT-SPI and a GTK fixture app" \
+      org.opencontainers.image.description="deskhand with a virtual X display, a window manager, D-Bus, AT-SPI, tesseract and GTK fixture apps" \
       org.opencontainers.image.source="https://github.com/all3n2601/deskhand" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 # tini: PID 1 that reaps the display, bus and window-manager processes. xdotool: the synthetic input the Linux
 # backend uses. libatk-adaptor and the Atspi typelib: the same accessibility stack as the `linux-atspi` CI job.
-# fonts-dejavu-core: without a font a GTK window has no text to read.
+# fonts-dejavu-core: without a font a GTK window has no text to read. gir1.2-gtk-4.0: the second toolkit the smoke test
+# drives (the GTK4 fixture of the `linux-atspi-toolkits` job). tesseract-ocr with its English data: what the `ocr` tool
+# runs on Linux (an optional program, found on PATH; nothing is linked), pinned to the bookworm versions: bump them with
+# the base image's digest (`apt-cache policy tesseract-ocr tesseract-ocr-eng tesseract-ocr-osd` in that image).
+ARG TESSERACT_VERSION=5.3.0-2
+ARG TESSDATA_VERSION=1:4.1.0-2
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         tini dbus at-spi2-core libatk-adaptor \
         xvfb x11-utils xdotool openbox \
-        python3 python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 fonts-dejavu-core \
+        python3 python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-atspi-2.0 fonts-dejavu-core \
+        "tesseract-ocr=${TESSERACT_VERSION}" "tesseract-ocr-eng=${TESSDATA_VERSION}" "tesseract-ocr-osd=${TESSDATA_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
 # A non-root user with no login shell and no password. The audit directory is a volume so it stays writable
@@ -50,8 +56,11 @@ RUN useradd --uid 10001 --user-group --no-create-home --home-dir /tmp/home --she
 COPY --from=build /out/deskhand /usr/local/bin/deskhand
 # The fixture is the one CI already drives (.github/workflows/ci.yml, job linux-atspi): one copy, not two.
 COPY --chmod=0755 ci/linux/fixture.py /opt/deskhand/fixture.py
+# The GTK4 fixture of the toolkit matrix (ci/linux/toolkits/gtk4.py), the smoke test's second toolkit.
+COPY --chmod=0755 ci/linux/toolkits/gtk4.py /opt/deskhand/fixture-gtk4.py
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/deskhand-sandbox
 COPY --chmod=0755 docker/smoke.sh /usr/local/lib/deskhand/smoke.sh
+COPY --chmod=0755 docker/mcp_smoke.py /usr/local/lib/deskhand/mcp_smoke.py
 
 # Everything that is written at run time goes under /tmp (a tmpfs with --read-only) or /var/lib/deskhand (the
 # audit log). These are also what `docker exec <container> deskhand ...` needs to reach the same display, buses
