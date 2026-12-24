@@ -482,6 +482,79 @@ jobs:
       - name: Release script tests (scripts/test)
         run: node --test scripts/test/*.test.mjs
 
+  # Package validation (R8.2, R8.3; docs/packaging-validation.md). Nothing is published, submitted or pushed, and no
+  # step has a secret: each job runs scripts/validate-packages.mjs on a checkout, with the unsigned fixture checksums
+  # (scripts/test/fixtures/dry-run-checksums) standing in for a release. The formula and manifests it generates say
+  # in their first line that they are not for publishing.
+  #
+  # The launcher: `npm pack`, install the tarball into a throwaway prefix without downloading a binary, run the
+  # installed `deskhand` against stand-in binaries (exit codes 127, 0, 7, 126; stdin and stdout pass through).
+  package-npm:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, node-version: "18" }
+          - { os: ubuntu-24.04, node-version: "22" }
+          # npm 11 blocks a dependency's install scripts unless the project approves them (docs/packaging-validation.md):
+          # the runners' own npm is 10.x, so this leg installs the npm the owner's machine has.
+          - { os: ubuntu-24.04, node-version: "22", npm: "11.20.0" }
+          - { os: macos-latest, node-version: "22" }
+          - { os: windows-latest, node-version: "22" }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Pin npm
+        if: matrix.npm
+        run: npm install -g npm@${{ matrix.npm }}
+      - run: npm --version
+      - name: Pack the launcher, install the tarball, run it
+        run: node scripts/validate-packages.mjs --only npm
+
+  # The Homebrew formula in a throwaway local tap (`brew tap-new --no-git`, never a repository, never pushed):
+  # `brew style` and `brew audit --strict --formula`, offline. The audit's online checks (the URL answers, the
+  # checksum matches, the repository is notable) need a real release and are left to the owner.
+  package-brew:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - run: brew --version
+      - name: Generate the formula and run brew style and brew audit --strict on it
+        run: node scripts/validate-packages.mjs --only brew
+
+  # The winget manifests: generated, checked against the pinned Microsoft 1.6.0 schemas, then `winget validate
+  # --manifest` (windows-latest has winget.exe; the step FAILS if a future image does not, instead of skipping),
+  # then a copy with its installer URL and hash removed, which winget validate must refuse.
+  package-winget:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Tool versions
+        shell: pwsh
+        run: |
+          ruby --version
+          winget --version
+      - name: Generate, check against the pinned schemas, winget validate
+        run: node scripts/validate-packages.mjs --only gen,schema,winget
+
   # Both extensions built with extension/build.sh and zipped (manifest.json at the root, the layout the
   # browser stores take), after checking that every version in the tree is the workspace version and that the
   # store-submission facts hold (description length, icons, required manifest keys, listing text, assets).

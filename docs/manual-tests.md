@@ -487,3 +487,25 @@ deskhand recipe list | grep -c built-in                              # 15
 7. **Unattended.** A schedule naming `finder-move-to-trash` or `finder-rename` (any parameters) or `calendar-create-event` with `confirm = true` must be refused by `deskhand schedule validate` (`marked risky ... not run unattended`).
 
 Not run: everything above. Not covered by any test: a live daemon answering `risky_mode` (only the fake hub over a real socket, `crates/rpc/tests/socket.rs`).
+
+## Package validation (R8.2, R8.3): checks that ran in CI, and what still needs the owner
+
+Background and the exact scope of each check: [packaging-validation.md](packaging-validation.md). CI (jobs `package-npm`, `package-brew`, `package-winget`) generated the Homebrew formula and the winget manifests from the **fixture** checksums (made-up hashes, `--allow-unsigned`), validated them, and packed and installed the npm launcher into a throwaway prefix. **Not run anywhere:** anything that needs a signed release, a registry, a tap repository, winget-pkgs or an installed package. Nothing was published, submitted or tagged.
+
+Locally, with no system package installed (needs node, npm and ruby; makes nothing outside a temp folder):
+
+```sh
+node scripts/validate-packages.mjs            # gen, schema, npm: expect [PASS] for all three
+node --test scripts/test/validate-packages.test.mjs
+```
+
+### Manual checks for the owner (what only a person with the release, an account or a clean machine can prove)
+
+1. **Signed release first.** Push the version tag only when you mean to release ([releasing.md](releasing.md)). Then generate from the real checksums (no `--allow-unsigned`): `gh release download vX.Y.Z --repo all3n2601/deskhand --pattern '*.sha256' --pattern '*.asc' --dir checksums && node scripts/gen-package-manifests.mjs --checksums checksums --out manifests --check`. The generator must accept the files; if it refuses one as unsigned the release is not what the packages describe.
+2. **Re-run the validation on the real checksums:** `node scripts/validate-packages.mjs --only gen,schema --checksums checksums` expects `[PASS]` for both.
+3. **Homebrew, on a Mac you can install to (this installs the package):** create `all3n2601/homebrew-deskhand`, put `manifests/Formula/deskhand.rb` in `Formula/`, then `brew tap all3n2601/deskhand`, `brew audit --strict --online all3n2601/deskhand/deskhand` (the online checks CI could not run: the URL answers, the checksum matches, the repository is notable), `brew install all3n2601/deskhand/deskhand`, `brew test deskhand`, `deskhand doctor`, `brew uninstall deskhand`. Do the same on Linux if you keep the `on_linux` block (CI never audited it).
+4. **winget, on Windows 10 or 11:** `winget validate --manifest <manifests\winget\manifests\a\all3n2601\deskhand\X.Y.Z>` (CI's result for this is in the `package-winget` job log: if it says winget was not on the runner, then **this is the first `winget validate` anyone has run**), then `winget settings --enable LocalManifestFiles`, `winget install --manifest <that folder>`, open a new terminal and run `deskhand --help`, then `winget uninstall deskhand`. Check that SmartScreen or Defender does not block the signed `deskhand.exe`.
+5. **winget-pkgs pull request:** fork `microsoft/winget-pkgs`, copy the folder under its `manifests/` at the same path, open the pull request, and answer its validation bot. Nothing submits this for you.
+6. **npm, clean machine, after publishing:** `npm install -g deskhand` (or `npx deskhand mcp` in an MCP client config) and then `deskhand --version`. **Check this on the newest npm (11.x) as well as npm 10:** npm 11 blocks dependency install scripts unless the package is approved, which would leave the launcher without its binary (exit 127, "no deskhand binary at ..."); see [packaging-validation.md](packaging-validation.md#npm-11-and-install-scripts). If it does, run `npm install -g deskhand --allow-scripts=deskhand` and decide whether the launcher should download its binary on first run instead.
+7. **MCP registry:** do not run `mcp-publisher publish` until the sandbox image is public on ghcr.io (R8.3, [releasing.md](releasing.md)); then `mcp-publisher validate` from `npm/` first.
+8. **A real install on a clean machine for each of the three, ending in an MCP client:** `deskhand mcp` answers `tools/list` and `deskhand doctor` shows the expected permissions. Never test this on a machine whose browser profiles or desktop session you cannot spare.

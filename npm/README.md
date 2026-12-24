@@ -7,4 +7,6 @@
 - No runtime dependencies; tests: `npm test` (Node 18+, no network).
 - `server.json` is the MCP registry entry for this package.
 
+**Known blocker before publishing:** npm 11 and later skip a dependency's install scripts unless they are allowed, and this launcher downloads its binary in `postinstall`. On such an npm, install with `npm install -g deskhand --allow-scripts=deskhand`, or the launcher exits 127 with "no deskhand binary". Whether to download on first run instead is undecided (see [docs/packaging-validation.md](../docs/packaging-validation.md)).
+
 Until it is published, build from source: see [docs/quickstart.md](../docs/quickstart.md).

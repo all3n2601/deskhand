@@ -47,6 +47,7 @@
 
 - [Roadmap](roadmap.md)
 - [Releasing](releasing.md)
+- [Package validation](packaging-validation.md)
 - [Versioning](versioning.md)
 - [Docs site](site.md)
 - [Manual tests](manual-tests.md)
