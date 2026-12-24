@@ -30,6 +30,15 @@ fn engine_without_sign<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> En
         .with_secrets(deskhand_core::Secrets::configured(cli.secrets_file.as_deref(), cli.secret_binds.clone(), cfg!(target_os = "macos")))
         .with_policy_note(cli.policy_note()) // R4.1: what `doctor` says about the policy file
         .with_protected_files(cli.policy_file.as_deref()) // R4.1: the agent may not open the file its rules come from
+        // nor deskhand's other own files: the secrets file, the audit log (its rotated files and lock too) and the recording folder
+        .with_protected(deskhand_core::ProtectedKind::SecretsFile, cli.secrets_file.as_deref())
+        .with_protected(deskhand_core::ProtectedKind::AuditLog, audit_log_for(cli).as_deref())
+        .with_protected(deskhand_core::ProtectedKind::RecordDir, cli.record.as_deref())
+}
+
+/// The audit log the daemon writes: `--audit`, else the default place (what `main::audit_path` opens).
+fn audit_log_for(cli: &Cli) -> Option<String> {
+    cli.audit.clone().or_else(|| deskhand_rpc::default_audit_path().map(|p| p.display().to_string()))
 }
 
 /// The engine `deskhand policy explain` asks: the same policy, clipboard, risky and foreground settings as `mcp` and `daemon`.

@@ -276,6 +276,58 @@ fn the_policy_file_cannot_be_opened_or_chosen_by_the_agent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A platform whose Open panels and uploads take any file (the platform's own file policy says yes), so only the engine's check stands.
+struct AnyFile(FakePlatform);
+impl Platform for AnyFile {
+    fn tree(&self, app: &str) -> Result<Node, ErrorCode> { self.0.tree(app) }
+    fn act(&self, app: &str, a: &Action) -> Result<Outcome, ErrorCode> { self.0.act(app, a) }
+    fn judge_file(&self, path: &str) -> Result<String, ErrorCode> { std::fs::canonicalize(path).map(|p| p.display().to_string()).map_err(|_| ErrorCode::NotFound) }
+}
+
+/// Audit (D): with `--secrets-file` set, `open_resource` on the secrets file and on the audit log passed every gate, so an agent could
+/// open the secret values in an editor and read them back with read_tree. Now the secrets file, the audit log (rotated files and lock
+/// too) and the recording folder are refused like the policy file, by open_resource, file_picker_choose and browser_upload_file.
+/// Mutation check: drop the `UploadFile` arm from `capability_decide`, or the `SecretsFile` entry from the set, and this fails.
+#[test]
+fn deskhands_own_files_cannot_be_opened_chosen_or_uploaded_by_the_agent() {
+    let dir = scratch("own-files");
+    for f in ["vault.json", "audit.jsonl", "audit.jsonl.1", ".audit.jsonl.lock", "notes.txt"] { std::fs::write(dir.join(f), "{}").unwrap(); }
+    std::fs::create_dir_all(dir.join("rec")).unwrap();
+    std::fs::write(dir.join("rec/s1.jsonl"), "{}").unwrap();
+    let p = |f: &str| dir.join(f).display().to_string();
+    let mut e = Engine::new(AnyFile(app_tree()), Policy::deny(vec![])).with_clock(Box::new(ManualClock::new(1_000_000))).with_approver(true)
+        .with_protected(ProtectedKind::SecretsFile, Some(&p("vault.json")))
+        .with_protected(ProtectedKind::AuditLog, Some(&p("audit.jsonl")))
+        .with_protected(ProtectedKind::RecordDir, Some(&p("rec")));
+    let open = |f: String| Capability::OpenResource { resource: f, app: Some("App".into()), activate: false };
+    let pick = |f: String| Capability::FilePickerChoose { app: "App".into(), picker_id: "p1".into(), path: Some(f), timeout_ms: 1_000 };
+    let upload = |f: String| Capability::Browser { app: "App".into(), op: BrowserOp::UploadFile { id: "1".into(), paths: vec![p("notes.txt"), f] } };
+    for (f, what) in [("vault.json", "secrets file"), ("audit.jsonl", "audit log"), ("audit.jsonl.1", "audit log"), (".audit.jsonl.lock", "audit log"), ("rec/s1.jsonl", "recording folder")] {
+        for (tool, req) in [("open_resource", open(p(f))), ("file_picker_choose", pick(p(f))), ("browser_upload_file", upload(p(f)))] {
+            assert_eq!(e.capability(&req).err(), Some(ErrorCode::PolicyBlocked), "{tool} {f}");
+            let d = e.take_detail().unwrap_or_default();
+            assert!(d.starts_with(tool) && d.contains(what), "{tool} {f}: {d}");
+            assert!(!d.contains(&dir.display().to_string()), "the refusal names no path: {d}");
+        }
+    }
+    // a protected path that does not exist (a rotation to come, a recording to come) gets the very same answer as one that does: no
+    // oracle for which exist (mutation check: put `judge_file` back before `refuse_protected` in `resolve_file_picker` and this fails)
+    for (f, what) in [("audit.jsonl.9", "audit log"), ("rec/new.jsonl", "recording folder")] {
+        assert!(!dir.join(f).exists());
+        for (tool, req) in [("open_resource", open(p(f))), ("file_picker_choose", pick(p(f))), ("browser_upload_file", upload(p(f)))] {
+            assert_eq!(e.capability(&req).err(), Some(ErrorCode::PolicyBlocked), "{tool} {f} (missing)");
+            let d = e.take_detail().unwrap_or_default();
+            assert!(d.starts_with(tool) && d.contains(what), "{tool} {f}: {d}");
+        }
+    }
+    // an ordinary file is not refused by this check (whatever the fake does with it after)
+    for req in [open(p("notes.txt")), pick(p("notes.txt"))] {
+        let _ = e.capability(&req);
+        assert!(!e.take_detail().unwrap_or_default().contains("which the agent may not open"), "{req:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------- explain says what the engine does
 
 /// What the engine answered, as a decision: refused by policy, held for a person, or let through (whatever happened after).
@@ -311,6 +363,14 @@ fn engine_answer(policy: &Policy, cap: Cap, file: &str) -> Decision {
         Cap::Foreground => vec![Box::new(|e| verdict(e.act("App", &Action::Activate)))],
     };
     calls.iter().map(|c| c(&mut grid_engine(policy))).fold(Allow, Decision::stricter)
+}
+
+/// What the hub answers to a window lease on the app under `policy` (the session's own policy allows everything).
+fn hub_lease_answer(policy: &Policy) -> Decision {
+    let e = Engine::new(named_platform().with_windows(vec![FakeWindow::new("Main")]), policy.clone()).with_clock(Box::new(ManualClock::new(1_000_000))).with_approver(true);
+    let mut h = Hub::new(e, Box::new(ManualClock::new(1)), Box::new(MemoryLog::new()));
+    let sid = h.open_session("grid", Policy::deny(vec![])).unwrap();
+    verdict(h.lease_scoped(&sid, "App", Some("0"), None))
 }
 
 #[test]
@@ -356,6 +416,13 @@ fn explain_gives_the_engines_own_answer_over_a_grid_of_policies() {
             };
             let did = engine_answer(&policy, cap, &file);
             assert_eq!(said, did, "{cap}: explain said {said}, the engine did {did}, under {base:?} {ask:?} {m:?}\n{:?}", e.explain(Some("App"), cap).steps);
+            // a window lease reads the app's windows (and answers a title), so the hub judges it as a read: on its own, not folded into the
+            // strictest answer above, where a lease let through would hide behind the read tools' refusal (audit fix to
+            // `lease_window_inner`; mutation check: take `check_lease_read` out of it and this fails)
+            if cap == Cap::Read {
+                let leased = hub_lease_answer(&policy);
+                assert_eq!(said, leased, "a window lease: explain said {said}, the hub did {leased}, under {base:?} {ask:?} {m:?}");
+            }
             checked += 1;
         }
     } } }

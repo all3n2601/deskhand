@@ -644,7 +644,9 @@ fn dispatch<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Value, meth
         // R7.6: who holds which lease, for anyone; taking a window back and giving it back are the person's, like resume
         "lease.list" => {
             let l = parse!(LeaseListParams);
-            ok(id, json!({"leases": hub.leases_list(l.app.as_deref())}))
+            // a session sees only the apps it may read; only a connection that never had a session is the person's and sees every lease
+            // (one whose session closed is judged under that session, which no longer exists: it sees none)
+            ok(id, json!({"leases": hub.leases_list_for(conn.session.as_deref().or(conn.opened.as_deref()), l.app.as_deref())}))
         }
         "lease.take_back" | "lease.give_back" => {
             if let Some(sid) = conn.opened.clone() {
@@ -1064,6 +1066,23 @@ mod tests {
         let mut c2 = ConnState::default();
         assert!(call(&mut h, &mut c2, narrow)["result"]["session"].is_string());
         assert_eq!(call(&mut h, &mut c2, &req(r#"{"type":"screenshot","app":"TextEdit"}"#))["error"]["data"]["code"], "policy_blocked");
+    }
+
+    /// Audit (A): `lease.list` from a session lists only the apps that session may read; the person's bare connection sees every lease.
+    #[test]
+    fn lease_list_from_a_session_leaves_out_the_apps_it_may_not_read() {
+        let (mut h, mut c) = opened();
+        call(&mut h, &mut c, r#"{"jsonrpc":"2.0","id":2,"method":"lease.acquire","params":{"app":"TextEdit"}}"#);
+        let list = r#"{"jsonrpc":"2.0","id":3,"method":"lease.list","params":{}}"#;
+        assert_eq!(call(&mut h, &mut c, list)["result"]["leases"].as_array().map(Vec::len), Some(1), "its own lease");
+        let mut narrow = ConnState::default();
+        call(&mut h, &mut narrow, r#"{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"name":"n","deny":["TextEdit"]}}"#);
+        assert_eq!(call(&mut h, &mut narrow, list)["result"]["leases"], json!([]), "a session that may not read the app is not told who holds it");
+        let mut bare = ConnState::default();
+        assert_eq!(call(&mut h, &mut bare, list)["result"]["leases"].as_array().map(Vec::len), Some(1), "the person sees every lease");
+        // a connection whose session closed is not the person's
+        call(&mut h, &mut narrow, r#"{"jsonrpc":"2.0","id":4,"method":"session.close"}"#);
+        assert_eq!(call(&mut h, &mut narrow, list)["result"]["leases"], json!([]), "closing its session does not make it the person");
     }
 
     #[test]

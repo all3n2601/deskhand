@@ -71,6 +71,7 @@ fn lease_lines(own: Option<&str>, leases: &[LeaseView], windows: &[deskhand_core
     let mut out = String::from("leases (only the holder may act there):\n");
     for l in leases {
         let who = if Some(l.holder.as_str()) == own { format!("you, {} s left unless you act", l.expires_in_ms.div_ceil(1000)) }
+            else if l.holder == PERSON && l.widened { format!("{TAKEN_BACK}, widened to every window with this title (two windows came to share it)") }
             else if l.holder == PERSON { TAKEN_BACK.to_string() }
             else { format!("session {}", token(&l.holder)) };
         match &l.window {
@@ -157,4 +158,21 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskhand_core::{LeasedWindow, WindowInfo};
+
+    /// Audit (B): a person's hold widened to every window of a shared title says so where the agent reads the leases.
+    #[test]
+    fn a_widened_take_back_says_so_in_the_lease_lines() {
+        let hold = |id: &str, widened: bool| LeaseView { app: "TextEdit".into(), scope: "window".into(), window: Some(LeasedWindow { id: id.into(), title: "Untitled".into() }), holder: PERSON.into(), name: String::new(), expires_in_ms: 1_000, widened };
+        let ws = [WindowInfo::new("0", "Untitled"), WindowInfo::new("1", "Untitled")];
+        let t = lease_lines(Some("s-1"), &[hold("0", true), hold("1", true)], &ws);
+        assert_eq!(t.matches("widened to every window with this title").count(), 2, "{t}");
+        assert!(t.contains("[0] \"Untitled\"") && t.contains("[1] \"Untitled\""), "{t}");
+        assert!(!lease_lines(None, &[hold("0", false)], &ws[..1]).contains("widened"));
+    }
 }

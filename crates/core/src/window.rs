@@ -219,6 +219,10 @@ pub struct Resolution {
     pub index: usize,
     /// The id the agent used, when another window now has the title it listed under that id.
     pub healed_from: Option<String>,
+    /// The window at the id still carries the listed title, but so does another window of the app: the match is by position alone, and
+    /// a window that closed before it could have slid another of that title into the place. A caller that must not follow a drift to
+    /// a same-title window (a person's hold, R7.6) treats this as it treats `Conflict`.
+    pub ambiguous: bool,
 }
 
 /// Find the window `id` meant. Ids are positions, so when a window closed or opened the same id can name
@@ -229,12 +233,12 @@ pub struct Resolution {
 pub fn resolve(id: &str, served: Option<&WindowInfo>, fresh: &[WindowInfo]) -> Result<Resolution, (ErrorCode, String)> {
     let at = fresh.iter().position(|w| w.id == id);
     let Some(listed) = served else {
-        return at.map(|index| Resolution { index, healed_from: None }).ok_or_else(|| (ErrorCode::NotFound, format!("the app has no window with id {}: list its windows", crate::token(id))));
+        return at.map(|index| Resolution { index, healed_from: None, ambiguous: false }).ok_or_else(|| (ErrorCode::NotFound, format!("the app has no window with id {}: list its windows", crate::token(id))));
     };
-    if let Some(index) = at.filter(|&i| fresh[i].title == listed.title) { return Ok(Resolution { index, healed_from: None }); }
     let same: Vec<usize> = fresh.iter().enumerate().filter(|(_, w)| w.title == listed.title).map(|(i, _)| i).collect();
+    if let Some(index) = at.filter(|&i| fresh[i].title == listed.title) { return Ok(Resolution { index, healed_from: None, ambiguous: same.len() > 1 }); }
     match same.as_slice() {
-        [index] => Ok(Resolution { index: *index, healed_from: Some(id.to_string()) }),
+        [index] => Ok(Resolution { index: *index, healed_from: Some(id.to_string()), ambiguous: false }),
         [] => Err((ErrorCode::NotFound, format!("the window listed as {} is gone, or its title changed: list the windows again", crate::token(id)))),
         _ => Err((ErrorCode::Conflict, format!("several windows now have the title that {} had when listed, so deskhand cannot tell which was meant: list the windows again", crate::token(id)))),
     }
@@ -352,6 +356,10 @@ pub trait WindowSystem {
     /// One write to the window at `id`, accepted or not (`Unsupported`: the app does not allow it). Never
     /// reads back; `apply` does.
     fn write(&self, id: &str, op: &WindowOp) -> Result<(), ErrorCode>;
+    /// The write `apply` makes, to the window at `id` that carried `title` when `apply` checked it. A backend whose `write` reads the
+    /// windows again to find the one at `id` (Linux X11: ids are places in a list) checks the title there too, so a window that closed in
+    /// between and moved the others up cannot turn the write onto a neighbour (`Conflict`). The default writes through `write`.
+    fn write_checked(&self, id: &str, title: &str, op: &WindowOp) -> Result<(), ErrorCode> { let _ = title; self.write(id, op) }
     /// Let the app catch up for this long before the next read-back.
     fn pause(&self, ms: u64);
 }
@@ -367,7 +375,7 @@ pub fn apply<S: WindowSystem>(sys: &S, id: &str, expect_title: Option<&str>, op:
     let at = format!("window [{}] {}", crate::token(&before.id), quote_title(&before.title));
     if let Some(why) = already(op, &before) { return Ok(Outcome::new(format!("{at}: {why}; nothing to do"), true)); }
     if let Some((code, _)) = refuse(op, &before) { return Err(code); }
-    sys.write(id, op)?;
+    sys.write_checked(id, &before.title, op)?;
     let mut waited = 0;
     let verdict = loop {
         let after = sys.windows()?;
@@ -529,6 +537,20 @@ mod tests {
                 (got, want) => panic!("{id}: got {got:?}, wanted {want:?}"),
             }
         }
+    }
+
+    /// Audit (B): a match by id and title when another window carries the title too is by position alone, and says so.
+    /// Mutation check: always answer `ambiguous: false` and this fails.
+    #[test]
+    fn a_match_at_the_id_says_when_another_window_carries_the_title_too() {
+        let listed = win("1", "Doc");
+        let r = resolve("1", Some(&listed), &[win("0", "Doc"), win("1", "Doc")]).unwrap();
+        assert_eq!((r.index, r.ambiguous, r.healed_from), (1, true, None));
+        let r = resolve("1", Some(&listed), &[win("0", "A"), win("1", "Doc")]).unwrap();
+        assert!(!r.ambiguous, "the title is the app's only one of it");
+        let r = resolve("2", Some(&win("2", "Doc")), &[win("0", "A"), win("1", "Doc")]).unwrap();
+        assert_eq!((r.index, r.ambiguous, r.healed_from.as_deref()), (1, false, Some("2")), "healed to the one window of the title");
+        assert!(!resolve("1", None, &[win("0", "Doc"), win("1", "Doc")]).unwrap().ambiguous, "never listed: the window at the id, nothing to compare");
     }
 
     #[test]

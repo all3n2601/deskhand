@@ -377,8 +377,9 @@ pub struct Engine<P: Platform> {
     foreground_rule: ForegroundRule,
     /// What the policy file and its last reload were (R4.1), for `doctor`; `None` with no policy file.
     policy_note: Option<String>,
-    /// Files the agent may not open or hand to an app (the policy file: R4.1), as their real paths.
-    protected_files: Vec<String>,
+    /// Files the agent may not open or hand to an app: the policy file (R4.1), the secrets file, the audit log and its family, the
+    /// recording folder (see `protect`).
+    protected: crate::Protected,
     /// Each time an app was brought forward for one action, for the audit log (taken by the hub).
     brought_forward: Vec<BroughtForward>,
     /// Fallback read-call counter when `Platform::platform_calls` returns `None`.
@@ -555,7 +556,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider().map(crate::PixelSource::new); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), prefetch: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, policy_note: None, protected_files: vec![], brought_forward: vec![], boundary_calls: Default::default() }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), prefetch: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, policy_note: None, protected: crate::Protected::default(), brought_forward: vec![], boundary_calls: Default::default() }
     }
 
     fn platform_tree(&self, app: &str) -> Result<Node, ErrorCode> {
@@ -1100,7 +1101,7 @@ impl<P: Platform> Engine<P> {
             _ => false,
         };
         let is_file = matches!(target, crate::resource::ResourceTarget::File { .. });
-        if is_file { self.refuse_protected("open_resource", &argument)?; } // R4.1: never the policy file
+        if is_file { self.refuse_protected("open_resource", &argument)?; } // R4.1: never one of deskhand's own files (see `protect`)
         // a link file goes where it points, and a page runs its scripts in any app but an editor: either way the site rules would be
         // skipped. Judged on the path as given and on the place it really is (a link named .txt that leads to a page is the page), and by
         // what the file starts with (a page called notes.txt is still a page). `who` is the app that will open it (None: not known)
@@ -1168,10 +1169,13 @@ impl<P: Platform> Engine<P> {
         self.check_actor(app)?;
         // R4.1: the files capability before the file is looked at, so a refusal never says whether it exists
         self.refuse_denied_caps(Some(app), &crate::caps::caps_of_capability(req))?;
+        // one of deskhand's own files is refused before the platform looks at the path, so the answer is the same whether it exists or
+        // not (a rotation to come, a recording to come): never an oracle for which of them exist. The real place is judged again after.
+        if let Some(p) = path { self.refuse_protected("file_picker_choose", p)?; }
         let path = match path {
             None => None,
             Some(p) => match self.platform.judge_file(p) {
-                Ok(real) => { self.refuse_protected("file_picker_choose", p)?; self.refuse_protected("file_picker_choose", &real)?; Some(real) }
+                Ok(real) => { self.refuse_protected("file_picker_choose", &real)?; Some(real) }
                 Err(c) => {
                     if c == ErrorCode::PolicyBlocked { self.metrics.policy_blocks += 1; self.last_detail = Some("file_picker_choose: that file may not be handed to an app: the person allows the folders files may come from (--upload-dirs, which needs the daemon started with --browser-bridge), and never a key or a credential".into()); }
                     else { self.last_detail = Some("file_picker_choose: that file is not usable (it is missing, a folder, a link to another kind of thing, or too large): the picker_id is not the problem".into()); }
@@ -1287,6 +1291,11 @@ impl<P: Platform> Engine<P> {
         if !req_caps.is_empty() {
             let cap_app = self.capability_app(req);
             self.refuse_denied_caps(cap_app.as_deref(), &req_caps)?;
+        }
+        // an upload hands a file to a page: never one of deskhand's own (policy, secrets, audit log, recordings), as open_resource and
+        // file_picker_choose refuse them
+        if let Capability::Browser { op: crate::BrowserOp::UploadFile { paths, .. }, .. } = req {
+            for p in paths { self.refuse_protected("browser_upload_file", p)?; }
         }
         // zoom: the numbers are judged here, once the policy has said the app may be looked at and before it costs a
         // read token or anything is photographed (whether the rectangle is inside the window is the platform's, which
@@ -1608,6 +1617,11 @@ impl<P: Platform> Engine<P> {
         self.refuse_denied_caps(Some(app), &[Cap::Read])
     }
 
+    /// What `check_read` would answer, with nothing counted or said: for a listing that leaves out what the caller may not read.
+    pub fn may_read(&self, app: &str) -> bool {
+        self.permits(&self.policy, app) && self.capability_verdict(Some(app), Cap::Read).0 != Decision::Deny
+    }
+
     /// Swap in a new policy (R4.1 hot reload): `Some` is a valid file merged with the flags, `None` a file that cannot be used,
     /// which blocks everything. One step: no call sees half of each. Requests parked on `ask` that the new policy refuses are
     /// withdrawn (see `recheck_approvals`); the number withdrawn is returned. `note` is what `doctor` shows from now on.
@@ -1638,32 +1652,25 @@ impl<P: Platform> Engine<P> {
     /// The same, when the engine is built.
     pub fn with_policy_note(mut self, note: Option<String>) -> Self { self.policy_note = note; self }
 
-    /// A file the agent may never open (`open_resource`) or choose in an Open panel (`file_picker_choose`): the policy file, which
-    /// is read again while running, so an agent that could edit it could change its own rules. Kept as its real path.
-    pub fn with_protected_file(mut self, path: &str) -> Self {
-        let real = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
-        if !self.protected_files.contains(&real) { self.protected_files.push(real); }
+    /// The policy file, which the agent may never open (`open_resource`), choose in an Open panel (`file_picker_choose`) or upload
+    /// (`browser_upload_file`): it is read again while running, so an agent that could edit it could change its own rules.
+    pub fn with_protected_file(self, path: &str) -> Self { self.with_protected(crate::ProtectedKind::PolicyFile, Some(path)) }
+
+    /// `with_protected_file` for an optional path.
+    pub fn with_protected_files(self, path: Option<&str>) -> Self { self.with_protected(crate::ProtectedKind::PolicyFile, path) }
+
+    /// Another of deskhand's own files the agent may never open, choose or upload, of `kind` (see `protect`); nothing for `None`.
+    pub fn with_protected(mut self, kind: crate::ProtectedKind, path: Option<&str>) -> Self {
+        if let Some(p) = path { self.protected.add(kind, p); }
         self
     }
 
-    /// `with_protected_file` for an optional path.
-    pub fn with_protected_files(self, path: Option<&str>) -> Self { match path { Some(p) => self.with_protected_file(p), None => self } }
-
-    /// Whether `path` (as the engine is about to hand it on) is one of the protected files; sets the detail when it is.
+    /// Whether `path` (as the engine is about to hand it on) is one of the protected files; sets the detail when it is. The detail says
+    /// what kind of file it is and never its path (the caller supplied the path; nothing more is told).
     fn refuse_protected(&mut self, tool: &str, path: &str) -> Result<(), ErrorCode> {
-        let real = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
-        // a hard link is another path to the same file: compared by device and inode as well (Unix)
-        #[cfg(unix)]
-        let same_file = {
-            use std::os::unix::fs::MetadataExt;
-            let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-            id(&real).is_some_and(|me| self.protected_files.iter().any(|p| id(p) == Some(me)))
-        };
-        #[cfg(not(unix))]
-        let same_file = false;
-        if self.protected_files.contains(&real) || same_file {
+        if let Some(kind) = self.protected.hit(path) {
             self.metrics.policy_blocks += 1;
-            self.last_detail = Some(format!("{tool}: that is deskhand's policy file, which the agent may not open or hand to an app (it is read again while running). Nothing was done; ask the person"));
+            self.last_detail = Some(format!("{tool}: that is {}, which the agent may not open or hand to an app. Nothing was done; ask the person", kind.reason()));
             return Err(ErrorCode::PolicyBlocked);
         }
         Ok(())

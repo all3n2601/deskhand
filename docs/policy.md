@@ -208,8 +208,34 @@ the agent rewriting its own rules:
   counts as open to others. The folders above those are not checked (that would refuse most home folders on shared machines).
   Access lists are not read: POSIX and macOS ACLs on the file or its folders are not checked (only the owner and the mode
   bits are), and neither are Windows access lists.
-- **The agent cannot open it through deskhand**: `open_resource` of the policy file (by any spelling: it is compared as its
-  real path, and on Unix a hard link to it too) and `file_picker_choose` of it are refused (`policy_blocked`). Opening the folder it is in is not refused (that would refuse opening the home folder): an agent walking an app to the file by hand is the limit stated below.
+- **The agent cannot open it through deskhand**: `open_resource` of the policy file, `file_picker_choose` of it and
+  `browser_upload_file` of it are refused (`policy_blocked`), by any spelling: it is compared as its real path, and on Unix a
+  hard link to it too. A policy file given as a symbolic link is made real again at every check as well as at startup, so a link
+  pointed at another file since startup (which is what a reload now reads) protects that file too. Opening the folder it is in is not refused (that would refuse opening the home folder): an agent walking an app to the file by hand is the limit stated below.
+  The same check protects deskhand's other own files (see [Protected files](#protected-files)).
+
+### Protected files
+
+Some of deskhand's own files would hand the agent what it must not have if it could open them in an app (and read them back
+with `read_tree`) or give them to a page. `open_resource`, `file_picker_choose` and `browser_upload_file` refuse each of them
+(`policy_blocked`; the detail says which kind of file it is, for example "that is deskhand's secrets file", and never its path):
+
+| File | Given by | What is protected |
+|---|---|---|
+| The policy file | `--policy-file` | the file |
+| The secrets file | `--secrets-file` | the file (JSON of the secret values `type_secret` types) |
+| The audit log | `--audit`, else the default place | the log, `<log>.<n>` (rotated files, and the names a rotation will use) and `.<log>.lock`, in the log's folder; a hard link to any of them that exists (Unix) |
+| The recording folder | `--record` | the folder and everything under it, by path (a hard link to a recording made outside the folder is not caught, on any platform) |
+
+A protected path is refused before the platform looks at it (`file_picker_choose` asks the platform whether the file is usable only
+after), so a protected file that does not exist yet (a rotation or a recording to come) gets the same answer as one that does: the
+refusal says nothing about which of them exist. Each path is compared by its real place (links and `..` followed; a file that does not exist yet, by its folder's real place)
+and, on Unix, by device and inode, so another spelling, a symbolic link or a hard link reaches the same refusal. Each protected
+path is made real again at every check, so a link retargeted since startup is followed where it points now. **Windows:** there
+is no inode to compare, so a hard link to a protected file is not caught there (another spelling or a symbolic link is).
+`deskhand audit export --out/--proof` files are not on the list: they are written by a separate `deskhand audit export` run,
+after the daemon started, so the daemon does not know them (`audit export` itself refuses to write over the log). A copy of a
+protected file made by other means (an agent with a shell) is an ordinary file; the limits below apply.
 - **Every change is in the audit log**, in the hash chain, with both hashes; `doctor` shows the hash in force.
 - **`--no-policy-reload`** reads the file once at startup, as before, for a deployment that wants changes only on restart.
 

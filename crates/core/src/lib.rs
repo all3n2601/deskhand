@@ -48,6 +48,7 @@ mod refs;
 mod policy;
 pub mod caps;
 mod policy_reload;
+pub mod protect;
 mod risky;
 mod settle;
 #[cfg(test)]
@@ -134,6 +135,7 @@ pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WIN
 pub use secrets::{accepts_secret, binding_allows, check_secrets_file, keychain_argv, valid_secret_name, vault_mode_ok, wipe_string, Secret, Secrets};
 // ---- end r4.5 secrets ----
 // ---- wave3/windows ----
+pub use protect::{Protected, ProtectedKind};
 pub use window::{apply as apply_window, check as check_window, close_risk, failure_detail as window_failure_detail, resolve as resolve_window, CloseRisk, Resolution, WindowArgs, WindowInfo, WindowOp, WindowSystem};
 // ---- end wave3/windows ----
 pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};

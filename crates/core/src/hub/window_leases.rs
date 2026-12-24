@@ -47,6 +47,10 @@ pub struct LeaseView {
     /// The name the holder's client gave its session (client-chosen: data, never trusted); empty for the person.
     pub name: String,
     pub expires_in_ms: u64,
+    /// A person's hold on a window whose title came to be shared by another window of the app: it now holds every window with that
+    /// title (deskhand cannot tell which one the person took back, and never lets go of the person's hold on a guess).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub widened: bool,
 }
 
 pub(super) struct WindowLease {
@@ -56,6 +60,8 @@ pub(super) struct WindowLease {
     window: LeasedWindow,
     expires_ms: u64,
     ttl_ms: u64,
+    /// A person's hold widened to every window with its title (see `reconcile`).
+    widened: bool,
 }
 
 /// The window leases of every app. Empty for nearly everyone, which is what keeps the old per-app check as cheap as it was.
@@ -186,24 +192,54 @@ pub enum Dropped {
     Ambiguous,
 }
 
-/// Re-point `leases` at the windows as they are now, and return the ones that cannot be kept, with why.
-/// Ids are positions: a lease follows its title (the rule `manage_window` uses), a lease whose window is gone is
-/// dropped, and leases of different holders that now name the same window are all dropped.
-pub(super) fn reconcile(leases: &mut Vec<WindowLease>, fresh: &[WindowInfo]) -> Vec<(WindowLease, Dropped)> {
+/// What `reconcile` changed: the leases let go, with why, and the person's holds widened (the id the hold was under, and how many
+/// windows it holds now).
+#[derive(Default)]
+pub(super) struct Reconciled {
+    pub dropped: Vec<(WindowLease, Dropped)>,
+    pub widened: Vec<(String, usize)>,
+}
+
+/// Re-point `leases` at the windows as they are now, and say which cannot be kept, with why.
+/// Ids are positions: a lease follows its title (the rule `manage_window` uses), and a lease whose window is gone is dropped.
+/// An agent's lease that can no longer be told from another window is dropped (fail closed for the agent): two windows with its title and
+/// neither at its id (`Gone`), or the window at its id carrying the title while another does too (`Ambiguous`: a match by position
+/// alone). So are agents' leases of different holders that now name one window.
+/// The person's hold is never let go on a guess: when its title is now on two windows or more (whether or not the window at its id still
+/// carries it), it is widened to every window with that title, and an agent's lease on any of them gives way to it.
+pub(super) fn reconcile(leases: &mut Vec<WindowLease>, fresh: &[WindowInfo]) -> Reconciled {
     let mut resolved: Vec<(WindowLease, usize)> = vec![];
-    let mut dropped = vec![];
+    let mut out = Reconciled::default();
     for mut l in std::mem::take(leases) {
         let listed = WindowInfo::new(l.window.id.clone(), l.window.title.clone());
+        let person = l.owner == PERSON;
         match crate::resolve_window(&l.window.id, Some(&listed), fresh) {
-            Ok(r) => { l.window.id = fresh[r.index].id.clone(); resolved.push((l, r.index)); }
-            Err(_) => dropped.push((l, Dropped::Gone)),
+            Ok(r) if !r.ambiguous => { l.window.id = fresh[r.index].id.clone(); resolved.push((l, r.index)); }
+            Ok(_) | Err((ErrorCode::Conflict, _)) if person => {
+                let same: Vec<usize> = fresh.iter().enumerate().filter(|(_, w)| w.title == l.window.title).map(|(i, _)| i).collect();
+                // written down once, when the hold first widens (a hold already widened stays so, and takes in a new window of the title)
+                if !l.widened { out.widened.push((l.window.id.clone(), same.len())); }
+                for i in same {
+                    let window = LeasedWindow { id: fresh[i].id.clone(), title: l.window.title.clone() };
+                    resolved.push((WindowLease { serial: l.serial, owner: PERSON.to_string(), window, expires_ms: l.expires_ms, ttl_ms: l.ttl_ms, widened: true }, i));
+                }
+            }
+            // an agent's lease matched by position alone (another window carries its title too) is dropped as it is on `Conflict`: it
+            // must never drift onto a same-title window that slid into its place (fail closed for the agent)
+            Ok(_) => out.dropped.push((l, Dropped::Ambiguous)),
+            Err(_) => out.dropped.push((l, Dropped::Gone)),
         }
     }
     let snapshot: Vec<(String, usize)> = resolved.iter().map(|(l, i)| (l.owner.clone(), *i)).collect();
     for (l, i) in resolved {
-        if snapshot.iter().any(|(o, j)| *j == i && *o != l.owner) { dropped.push((l, Dropped::Ambiguous)); } else { leases.push(l); }
+        if l.owner != PERSON && snapshot.iter().any(|(o, j)| *j == i && *o != l.owner) { out.dropped.push((l, Dropped::Ambiguous)); continue; }
+        // one holder twice on one window (a widened hold over a window it held already): kept once, for the longer
+        match leases.iter_mut().find(|k| k.owner == l.owner && k.window.id == l.window.id) {
+            Some(k) => { k.expires_ms = k.expires_ms.max(l.expires_ms); k.widened |= l.widened; }
+            None => leases.push(l),
+        }
     }
-    dropped
+    out
 }
 
 fn holder_text(owner: &str, name: Option<&str>) -> String {
@@ -246,6 +282,10 @@ impl<P: Platform> Hub<P> {
         self.leases.get(app).is_some_and(|l| l.owner == sid) || self.window_leases.of(app).iter().any(|l| l.owner == sid)
     }
 
+    /// Whether a refusal may quote a held window's title to `sid`: it may read the app under the name it asked for and under the name the
+    /// leases are kept by (`App#412` and `App`: a deny on any one instance refuses the bare name, so titles are withheld then too).
+    fn titles_for(&mut self, sid: &str, full: &str) -> bool { self.may_see_leases(sid, full) && self.may_see_leases(sid, lease_key(full)) }
+
     /// Let go of what has lapsed on `app`. Called wherever the app's lease was dropped if it lapsed.
     pub(super) fn expire_window_leases(&mut self, app: &str) {
         let app = lease_key(app);
@@ -278,8 +318,12 @@ impl<P: Platform> Hub<P> {
     /// Re-point the app's window leases at the windows as they are now, letting go (and writing down) those that cannot be kept.
     fn reconcile_app(&mut self, app: &str, fresh: &[WindowInfo]) {
         let app = lease_key(app);
-        let dropped = reconcile(self.window_leases.of_mut(app), fresh);
+        let Reconciled { dropped, widened } = reconcile(self.window_leases.of_mut(app), fresh);
         self.window_leases.tidy(app);
+        // the person's hold widened: written down (window ids only, never a title), and shown by `lease.list` and `list_windows`
+        for (was, n) in widened {
+            self.log(PERSON, "lease.window_widened", Some(app), Some(format!("window {}: its title is now on {n} windows, so the person's hold covers all of them", crate::token(&was))), "ok");
+        }
         for (l, why) in dropped {
             let (event, result) = match why { Dropped::Gone => ("lease.window_gone", "ok"), Dropped::Ambiguous => ("lease.window_ambiguous", "ok") };
             self.log(&l.owner, event, Some(app), Some(format!("window {}", crate::token(&l.window.id))), result);
@@ -312,7 +356,8 @@ impl<P: Platform> Hub<P> {
                     (None, None) => "this action is the app's, not one window's: it needs the app's lease".to_string(),
                 };
                 let by = foreign.as_ref().map(|f| f.0.clone()).or(app_owner.clone());
-                self.refuse(say(self, true), say(self, false), by.as_deref());
+                let titles = self.titles_for(sid, full); // a window's title only to a session that may read the app
+                self.refuse(say(self, titles), say(self, false), by.as_deref());
                 Err(ErrorCode::NoLease)
             }
             Target::Windows(ids) => {
@@ -330,7 +375,8 @@ impl<P: Platform> Hub<P> {
                         }
                     };
                     let by = foreign.clone().or(app_owner.clone().filter(|o| o != sid));
-                    self.refuse(say(self, true), say(self, false), by.as_deref());
+                    let titles = self.titles_for(sid, full);
+                    self.refuse(say(self, titles), say(self, false), by.as_deref());
                     return Err(ErrorCode::NoLease);
                 }
                 Ok(())
@@ -387,11 +433,13 @@ impl<P: Platform> Hub<P> {
         if !self.window_leases.any(app) { return None; }
         let fresh = self.windows_now(Some(sid), full).ok()?;
         self.reconcile_app(app, &fresh);
+        let titles = self.titles_for(sid, full);
+        let at = |id: &str, title: &str| if titles { window_text(id, title) } else { window_plain(id) };
         match target_of(action, &fresh) {
-            Target::App => self.foreign_window_holder(sid, app).map(|l| format!("{} is held by {}", window_text(&l.window.id, &l.window.title), self.holder_of(&l.owner))),
+            Target::App => self.foreign_window_holder(sid, app).map(|l| format!("{} is held by {}", at(&l.window.id, &l.window.title), self.holder_of(&l.owner))),
             Target::Windows(ids) => ids.iter().find_map(|id| {
                 let l = self.window_leases.of(app).iter().find(|l| l.owner != sid && l.window.id == *id)?;
-                Some(format!("{} is held by {}", window_text(id, &l.window.title), self.holder_of(&l.owner)))
+                Some(format!("{} is held by {}", at(id, &l.window.title), self.holder_of(&l.owner)))
             }),
         }
     }
@@ -403,8 +451,11 @@ impl<P: Platform> Hub<P> {
         let full = app; let app = lease_key(app);
         if !self.window_leases.any(app) { return Ok(()); }
         if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
+        // the whole-app lease needs no read capability, so a window's title is told only to a session that may read the app
+        let titles = self.titles_for(sid, full);
         if let Some(l) = self.foreign_window_holder(sid, app) {
-            let (d, owner) = (format!("{} is held by {}: the app cannot be leased while a window of it is", window_text(&l.window.id, &l.window.title), self.holder_of(&l.owner)), l.owner.clone());
+            let at = if titles { window_text(&l.window.id, &l.window.title) } else { window_plain(&l.window.id) };
+            let (d, owner) = (format!("{at} is held by {}: the app cannot be leased while a window of it is", self.holder_of(&l.owner)), l.owner.clone());
             self.refuse_held_by(d, &owner);
             return Err(ErrorCode::Locked);
         }
@@ -426,7 +477,9 @@ impl<P: Platform> Hub<P> {
 
     fn lease_window_inner(&mut self, sid: &str, app: &str, window: &str, ttl_ms: Option<u64>) -> Result<Granted, ErrorCode> {
         let full = app; let app = lease_key(app);
-        self.check_session_policy(sid, full)?;
+        // a read of the app, judged as one before its windows are listed (an app the policy denies must not answer a window title, nor
+        // say by `not_found` against `ok` whether it runs)
+        self.check_lease_read(sid, full)?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_MS).clamp(MIN_LEASE_MS, MAX_LEASE_MS);
         self.drop_if_expired(app);
         let fresh = self.windows_now(Some(sid), full)?;
@@ -459,11 +512,18 @@ impl<P: Platform> Hub<P> {
             self.refuse_held_by(d, &owner);
             return Err(ErrorCode::Locked);
         }
+        // a window whose title another window of the app carries too could not be told from it at a later check (ids are positions, and
+        // the title is what a lease is checked against): such a lease would be dropped as ambiguous at once, or drift. Refused up front,
+        // as Linux X11 refuses an `xN` window
+        if fresh.iter().filter(|o| o.title == w.title).count() > 1 {
+            self.engine.set_detail(format!("another window of the app has the same title as {}, so a lease on it could not be told from that window later: lease the app instead, or give the window a title of its own", window_plain(&w.id)));
+            return Err(ErrorCode::Conflict);
+        }
         let serial = self.window_leases.next_serial();
         let held = self.window_leases.of_mut(app);
         match held.iter_mut().find(|l| l.owner == sid && l.window.id == w.id) {
             Some(l) => { l.expires_ms = now + ttl; l.ttl_ms = ttl; }
-            None => held.push(WindowLease { serial, owner: sid.to_string(), window: leased.clone(), expires_ms: now + ttl, ttl_ms: ttl }),
+            None => held.push(WindowLease { serial, owner: sid.to_string(), window: leased.clone(), expires_ms: now + ttl, ttl_ms: ttl, widened: false }),
         }
         Ok(Granted { ttl_ms: ttl, window: Some(leased) })
     }
@@ -481,9 +541,10 @@ impl<P: Platform> Hub<P> {
         let full = app; let app = lease_key(app);
         self.session(sid)?;
         self.drop_if_expired(app);
-        if self.window_leases.any(app) {
-            if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
-        }
+        // nothing of this session's to let go: answered without reading the app's windows (a release is no way to list an app the
+        // session may not read)
+        if !self.window_leases.of(app).iter().any(|l| l.owner == sid) { return Err(ErrorCode::NoLease); }
+        if let Ok(fresh) = self.windows_now(Some(sid), full) { self.reconcile_app(app, &fresh); }
         self.engine.set_actor(sid);
         let served = self.engine.served_window(full, window);
         let id = match self.windows_now(Some(sid), full).ok().and_then(|f| crate::resolve_window(window, served.as_ref(), &f).ok().map(|r| f[r.index].id.clone())) {
@@ -513,13 +574,22 @@ impl<P: Platform> Hub<P> {
             self.drop_if_expired(&a);
             let now = self.clock.now_ms();
             if let Some(l) = self.leases.get(&a) {
-                out.push(LeaseView { app: a.clone(), scope: "app".into(), window: None, holder: l.owner.clone(), name: self.name_of(&l.owner).unwrap_or_default(), expires_in_ms: l.expires_ms.saturating_sub(now) });
+                out.push(LeaseView { app: a.clone(), scope: "app".into(), window: None, holder: l.owner.clone(), name: self.name_of(&l.owner).unwrap_or_default(), expires_in_ms: l.expires_ms.saturating_sub(now), widened: false });
             }
-            let mut ws: Vec<LeaseView> = self.window_leases.of(&a).iter().map(|l| LeaseView { app: a.clone(), scope: "window".into(), window: Some(l.window.clone()), holder: l.owner.clone(), name: self.name_of(&l.owner).unwrap_or_default(), expires_in_ms: l.expires_ms.saturating_sub(now) }).collect();
+            let mut ws: Vec<LeaseView> = self.window_leases.of(&a).iter().map(|l| LeaseView { app: a.clone(), scope: "window".into(), window: Some(l.window.clone()), holder: l.owner.clone(), name: self.name_of(&l.owner).unwrap_or_default(), expires_in_ms: l.expires_ms.saturating_sub(now), widened: l.widened }).collect();
             ws.sort_by(|x, y| x.window.as_ref().map(|w| &w.id).cmp(&y.window.as_ref().map(|w| &w.id)));
             out.extend(ws);
         }
         out
+    }
+
+    /// `leases_list` as a session may see it: only the apps it may read (its own policy, the daemon's policy and the read capability).
+    /// The person's bare connection (`sid` `None`) sees every lease, by design: the leases are the person's to manage.
+    pub fn leases_list_for(&mut self, sid: Option<&str>, app: Option<&str>) -> Vec<LeaseView> {
+        let all = self.leases_list(app);
+        let Some(sid) = sid else { return all };
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        all.into_iter().filter(|v| *seen.entry(v.app.clone()).or_insert_with(|| self.may_see_leases(sid, &v.app))).collect()
     }
 
     /// The person takes `app` (or one of its windows) back: every lease that covers it is dropped and a hold of the person's is put in
@@ -559,7 +629,7 @@ impl<P: Platform> Hub<P> {
                 let serial = self.window_leases.next_serial();
                 let held = self.window_leases.of_mut(app);
                 held.retain(|l| l.window.id != w.id);
-                held.push(WindowLease { serial, owner: PERSON.to_string(), window: LeasedWindow { id: w.id.clone(), title: w.title.clone() }, expires_ms: now + hold, ttl_ms: hold });
+                held.push(WindowLease { serial, owner: PERSON.to_string(), window: LeasedWindow { id: w.id.clone(), title: w.title.clone() }, expires_ms: now + hold, ttl_ms: hold, widened: false });
                 for v in &dropped { self.window_lease_ended(app, &v.holder); }
             }
         }
@@ -601,7 +671,10 @@ impl<P: Platform> Hub<P> {
                 let id = crate::resolve_window(window, None, &fresh).map(|r| fresh[r.index].id.clone()).unwrap_or_else(|_| window.to_string());
                 let held = self.window_leases.of_mut(app);
                 let before = held.len();
-                held.retain(|l| !(l.owner == PERSON && l.window.id == id));
+                // a hold widened over every window of a shared title is one take-back: giving back any of its windows gives back all of
+                // them (its copies share the serial of the hold they came from)
+                let serials: Vec<u64> = held.iter().filter(|l| l.owner == PERSON && l.window.id == id && l.widened).map(|l| l.serial).collect();
+                held.retain(|l| !(l.owner == PERSON && (l.window.id == id || (l.widened && serials.contains(&l.serial)))));
                 let found = held.len() != before;
                 self.window_leases.tidy(app);
                 if found { Ok(()) } else { Err(ErrorCode::NotFound) }
@@ -615,7 +688,7 @@ mod tests {
     use super::*;
 
     fn w(id: &str, title: &str) -> WindowInfo { WindowInfo::new(id, title).at(0, 0, 100, 100) }
-    fn lease(owner: &str, id: &str, title: &str) -> WindowLease { WindowLease { serial: 0, owner: owner.into(), window: LeasedWindow { id: id.into(), title: title.into() }, expires_ms: 10, ttl_ms: 10 } }
+    fn lease(owner: &str, id: &str, title: &str) -> WindowLease { WindowLease { serial: 0, owner: owner.into(), window: LeasedWindow { id: id.into(), title: title.into() }, expires_ms: 10, ttl_ms: 10, widened: false } }
 
     #[test]
     fn the_generation_moves_on_every_change_of_an_apps_leases_and_only_then() {
@@ -680,11 +753,11 @@ mod tests {
     fn a_lease_follows_its_window_by_title_and_is_dropped_when_the_window_is_gone() {
         let mut ls = vec![lease("a", "0.2", "Report")];
         // another window closed before it: the report is now at 0.1
-        let dropped = reconcile(&mut ls, &[w("0.1", "Report")]);
+        let dropped = reconcile(&mut ls, &[w("0.1", "Report")]).dropped;
         assert!(dropped.is_empty());
         assert_eq!(ls[0].window.id, "0.1");
         // the report closed and another window slid into its place
-        let dropped = reconcile(&mut ls, &[w("0.1", "Other")]);
+        let dropped = reconcile(&mut ls, &[w("0.1", "Other")]).dropped;
         assert_eq!(dropped.len(), 1);
         assert!(ls.is_empty());
         assert_eq!(dropped[0].1, Dropped::Gone);
@@ -694,12 +767,74 @@ mod tests {
     fn leases_of_two_holders_that_come_to_name_one_window_are_both_dropped() {
         // two windows titled alike, one lease each; the first closes
         let mut ls = vec![lease("a", "0.1", "Untitled"), lease("b", "0.2", "Untitled")];
-        let dropped = reconcile(&mut ls, &[w("0.1", "Untitled")]);
+        let dropped = reconcile(&mut ls, &[w("0.1", "Untitled")]).dropped;
         assert!(ls.is_empty(), "nobody keeps a window that may not be theirs");
         assert_eq!(dropped.iter().map(|d| d.1).collect::<Vec<_>>(), vec![Dropped::Ambiguous, Dropped::Ambiguous]);
         // one holder with both is not a clash
         let mut ls = vec![lease("a", "0.1", "Untitled")];
-        assert!(reconcile(&mut ls, &[w("0.1", "Untitled")]).is_empty());
+        assert!(reconcile(&mut ls, &[w("0.1", "Untitled")]).dropped.is_empty());
         assert_eq!(ls.len(), 1);
+    }
+
+    fn held(ls: &[WindowLease]) -> Vec<(String, String, bool)> {
+        let mut v: Vec<_> = ls.iter().map(|l| (l.owner.clone(), l.window.id.clone(), l.widened)).collect();
+        v.sort();
+        v
+    }
+
+    /// Audit (B): a second window given the person's held title (`Untitled`, a Save As) made `resolve` answer `Conflict`, and the hold
+    /// was dropped as gone, after which an agent could take the app. Mutation check: map the person's `Conflict` back to `Gone` (or drop the
+    /// `ambiguous` arm) and this fails.
+    #[test]
+    fn the_persons_hold_is_widened_never_dropped_when_its_title_comes_to_be_shared() {
+        // the held window closed and two others carry its title: resolve cannot tell which (Conflict)
+        let mut ls = vec![lease(PERSON, "0.2", "Untitled")];
+        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.3", "Untitled"), w("0.4", "Other")]);
+        assert!(r.dropped.is_empty(), "the person's hold is never let go on a guess");
+        assert_eq!(r.widened, vec![("0.2".to_string(), 2)]);
+        assert_eq!(held(&ls), vec![(PERSON.into(), "0.1".into(), true), (PERSON.into(), "0.3".into(), true)]);
+        // looked at again: still both, and not written down twice
+        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.3", "Untitled"), w("0.4", "Other")]);
+        assert!(r.dropped.is_empty() && r.widened.is_empty(), "widened once");
+        assert_eq!(ls.len(), 2);
+        // one of them closes: the hold folds back onto the one left, still marked as widened
+        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.3", "Other")]);
+        assert!(r.dropped.is_empty());
+        assert_eq!(held(&ls), vec![(PERSON.into(), "0.1".into(), true)]);
+    }
+
+    #[test]
+    fn the_persons_hold_does_not_drift_to_a_same_title_window_at_its_id() {
+        // the window at the id still carries the title, but so does another: a match by position alone, so the hold widens
+        let mut ls = vec![lease(PERSON, "0.1", "Untitled")];
+        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.2", "Untitled")]);
+        assert_eq!(r.widened, vec![("0.1".to_string(), 2)]);
+        assert_eq!(held(&ls), vec![(PERSON.into(), "0.1".into(), true), (PERSON.into(), "0.2".into(), true)]);
+        // an agent's lease in the same place is dropped: by position alone it may be another window now (fail closed for the agent).
+        // Three windows of one title: the first closed and the others moved up, so `0.1` now carries the title but is not the window leased.
+        // Mutation check: keep an ambiguous agent match (`Ok(r) if !(person && r.ambiguous)`) and this fails.
+        let mut ls = vec![lease("a", "0.1", "Untitled")];
+        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.2", "Untitled"), w("0.3", "Untitled")]);
+        assert_eq!(r.dropped.iter().map(|d| (d.0.owner.as_str(), d.1)).collect::<Vec<_>>(), vec![("a", Dropped::Ambiguous)]);
+        assert!(ls.is_empty() && r.widened.is_empty());
+    }
+
+    #[test]
+    fn an_agents_lease_that_cannot_be_told_apart_is_dropped_and_gives_way_to_the_persons_widened_hold() {
+        // fail closed for the agent: its window closed and two carry its title
+        let mut ls = vec![lease("a", "0.2", "Untitled")];
+        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.3", "Untitled")]);
+        assert_eq!(r.dropped.iter().map(|d| d.1).collect::<Vec<_>>(), vec![Dropped::Gone]);
+        assert!(ls.is_empty());
+        // the person's hold widens over a window an agent holds: the agent's lease is let go, the person's kept
+        let mut ls = vec![lease(PERSON, "0.1", "Untitled"), lease("a", "0.2", "Untitled")];
+        let r = reconcile(&mut ls, &[w("0.1", "Untitled"), w("0.2", "Untitled")]);
+        assert_eq!(r.dropped.iter().map(|d| (d.0.owner.as_str(), d.1)).collect::<Vec<_>>(), vec![("a", Dropped::Ambiguous)]);
+        assert_eq!(held(&ls), vec![(PERSON.into(), "0.1".into(), true), (PERSON.into(), "0.2".into(), true)]);
+        // a person's hold and an agent's that come to name one window: the person's is kept (it used to be dropped with the agent's)
+        let mut ls = vec![lease(PERSON, "0.1", "Report"), lease("a", "0.2", "Report")];
+        let r = reconcile(&mut ls, &[w("0.1", "Report")]);
+        assert_eq!(r.dropped.iter().map(|d| d.0.owner.as_str()).collect::<Vec<_>>(), vec!["a"]);
+        assert_eq!(held(&ls), vec![(PERSON.into(), "0.1".into(), false)]);
     }
 }
