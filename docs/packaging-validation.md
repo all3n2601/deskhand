@@ -34,7 +34,7 @@ Three read-only jobs in `.github/workflows/ci.yml` (they run on every pull reque
   (no git repository, so it cannot be pushed), copies the generated `deskhand.rb` in, runs `brew trust --formula` on
   it (current Homebrew refuses to load a formula from a tap it was not told to trust; the trust list is a file under
   `$XDG_CONFIG_HOME`, which the script points into its temp folder, so `~/.homebrew/trust.json` is never written),
-  runs `brew style` and `brew audit --strict --formula`, and removes the tap. It installs no package. The script refuses to touch a tap of
+  runs `brew style` and `brew audit --strict --formula`, and removes the tap. It installs no package. **On your own machine** the step is not sandboxed: `brew tap-new` creates the tap inside the real Homebrew prefix (removed at the end, and the script refuses to touch a tap of that name it did not make), and `brew style` may install rubocop gems into Homebrew's vendor folder, which stay; only the trust list is kept in a temp folder. Prefer CI for this step. The script refuses to touch a tap of
   that name it did not make (a marker file inside it says so).
 - **package-winget**: `windows-latest`: `--only gen,schema,winget`. The runner has `winget.exe` (v1.11.510 on the first run) and `winget validate --manifest` accepts the generated folder; the step **fails** if a future image lacks winget, it does not skip. A copy of the manifest without `InstallerUrl` and `InstallerSha256` must be refused by `winget validate` too (a mutation check, so a green result means the validator looked). The pinned-schema check runs in the same job and in the `node-scripts` job's tests.
 

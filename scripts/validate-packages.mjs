@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Validates the package definitions that are prepared but not published (roadmap R8.2 and R8.3): the Homebrew
 // formula, the winget manifests and the npm launcher. Read-only: it publishes, submits and pushes nothing, needs no
-// token, and downloads nothing (the one exception: `--brew` makes Homebrew itself refresh its rubocop gems).
+// token, and downloads nothing (one exception, with `--only brew` or `--all`: see the brew step).
 //
 //   node scripts/validate-packages.mjs [--only STEP[,STEP...] | --all] [--checksums DIR] [--keep DIR]
 //                                      [--skip-missing] [--online]
@@ -19,7 +19,9 @@
 //           missing file: exit 126).
 //   brew    OPT-IN, needs Homebrew. Makes a throwaway local tap (`brew tap-new --no-git deskhand-ci/validate`, never a
 //           git repository, never pushed), copies the generated formula in, runs `brew style` and
-//           `brew audit --strict --formula`, then removes the tap. Installs no package. `--online` adds `--online` to
+//           `brew audit --strict --formula`, then removes the tap. Installs no package, BUT it works inside your real Homebrew
+//           prefix: `brew tap-new` creates the tap under it (removed at the end), and `brew style` may install rubocop gems into
+//           Homebrew's own vendor folder (they stay). Only the trust list is kept in the temp folder. Prefer CI for this step. `--online` adds `--online` to
 //           the audit (it fetches the URLs, which only works for a real signed release, not for fixtures).
 //   winget  OPT-IN, needs winget.exe (Windows): `winget validate --manifest <generated folder>`.
 //
@@ -233,7 +235,7 @@ function stepBrew(ctx) {
   const repo = (tap) => run("brew", ["--repository", tap], { env });
   const tapDir = repo(BREW_TAP).stdout.trim();
   if (tapDir && existsSync(tapDir)) {
-    if (!existsSync(join(tapDir, TAP_MARKER))) return { status: "fail", lines: [`the tap ${BREW_TAP} already exists at ${tapDir} and was not made by this script: not touching it`] };
+    if (!existsSync(join(tapDir, TAP_MARKER))) return { status: "fail", lines: [`the tap ${BREW_TAP} already exists at ${tapDir} and was not made by this script (or an earlier run stopped before it could mark it): not touching it. If it is a leftover of this script, run \`brew untap ${BREW_TAP}\` and try again`] };
     run("brew", ["untap", BREW_TAP], { env }); // left over from an earlier run of this script
   }
   const mk = run("brew", ["tap-new", "--no-git", BREW_TAP], { env });
