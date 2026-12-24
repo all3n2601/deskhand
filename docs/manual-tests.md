@@ -724,10 +724,16 @@ Smaller probe without TextEdit: a private daemon in its own process group (`perl
 
 Daemon probe with a temporary trace in the helper (epoch ms, `[NSApp isActive]`): `finishLaunching` returned at 582866 with `active=false`; the first pass of the loop ordered the pill front (`orderFrontRegardless`) and dequeued an AppKit-defined event (type 13) at 582924, still `active=false`; from the next pass, 582960, `active=true`. The poll saw the helper in front at 582926 until it hid at 584353. Launch Services listed it as `type="UIElement"` and `(in front)`.
 
-**After (background-only helper).** Daemon probe: no front change (`1798137661446 front=ASN:0x0-0x5d35d3: pid=3697 T3 Code (Nightly)` and nothing else), the pill on screen (`CGWindowListCopyWindowInfo`, on-screen only: one window of the helper at layer 101, alpha 1), Launch Services type `BackgroundOnly`. By hand with `B` and a `P` line, both panels (the pill and the 56 by 56 pointer) were on screen at alpha 1. Kit: `PASS setup` (scratch document open in TextEdit, folder in Finder), `PASS R3.8` (undo took the appended text out and left the rest), front app T3 Code (Nightly) at the start and the end, and the poll log for the whole run is one line:
+**After (background-only helper).** Daemon probe: no front change (`1798137661446 front=ASN:0x0-0x5d35d3: pid=3697 T3 Code (Nightly)` and nothing else), the pill ordered on screen per the window list (`CGWindowListCopyWindowInfo`, on-screen only: one window of the helper at layer 101, alpha 1), Launch Services type `BackgroundOnly`. By hand with `B` and a `P` line, both panels (the pill and the 56 by 56 pointer) were ordered on screen per the window list at alpha 1. Kit: `PASS setup` (scratch document open in TextEdit, folder in Finder), `PASS R3.8` (undo took the appended text out and left the rest), front app T3 Code (Nightly) at the start and the end, and the poll log for the whole run is one line:
 
 ```
 1798137671654 front=ASN:0x0-0x5d35d3: pid=3697 T3 Code (Nightly)
 ```
 
+Visual check: a screen capture while the fixed helper showed a pill ("deskhand is using TextEdit - press Esc twice to stop", bottom right of the main display) and a pointer click overlay (blue arrow at the requested point): both drawn under policy Prohibited on this Mac (debug build, one display, standalone helper fed `B`/`P` lines). Not measured: full-screen Spaces, a second Space, Stage Manager, other macOS versions.
+
+The helper now checks what `setActivationPolicy:` answered and reads `activationPolicy` back; if it is not background only, it writes a line to standard error and exits with code 3 before any panel exists (no pill rather than a front steal).
+
 Not measured: why only the daemon-spawned helper was activated (the parent process and process group differ from a hand run); a release build; another macOS version.
+
+Follow-ups: `crates/cli/src/selftest/checks/secret.rs` (the kit's own secure-field osascript app) also sets Accessory and was not measured for a front steal.

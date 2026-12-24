@@ -27,6 +27,13 @@ pub const HELPER_ARG: &str = "indicator-helper";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const HELPER_ACTIVATION_POLICY: isize = 2;
 
+/// Whether the helper may draw, from what `setActivationPolicy:` answered and the `activationPolicy` read back after it: `None` to go
+/// on, or the exit code to stop with before any panel exists. No pill is better than a pill whose process could take the front.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn policy_refusal(accepted: bool, read_back: isize) -> Option<i32> {
+    if accepted && read_back == HELPER_ACTIVATION_POLICY { None } else { Some(3) }
+}
+
 /// How long the pill stays after the last call ended well.
 const LINGER_MS: u64 = 2_500;
 /// A call must still be running after this long before the pill goes up for it, so a call that is refused at once (an app the policy
@@ -463,7 +470,13 @@ mod mac {
             let outer = objc_autoreleasePoolPush();
             let app = send!(Id; class!("NSApplication"), "sharedApplication");
             // before any window exists: background only, so no Dock icon, no menu bar, and never the active app (see the constant)
-            send!(bool; app, "setActivationPolicy:", HELPER_ACTIVATION_POLICY => isize);
+            let accepted = send!(bool; app, "setActivationPolicy:", HELPER_ACTIVATION_POLICY => isize);
+            let read_back = send!(isize; app, "activationPolicy");
+            if let Some(code) = policy_refusal(accepted, read_back) {
+                eprintln!("deskhand indicator-helper: the activation policy is {read_back}, not background only ({HELPER_ACTIVATION_POLICY}): no pill is drawn");
+                objc_autoreleasePoolPop(outer);
+                return code;
+            }
             send!((); app, "finishLaunching");
             let (sx, _sy, sw, main_h) = crate::displays::main_bounds();
             let initial = Rect { x: 0.0, y: 0.0, w: 320.0, h: 28.0 };
@@ -588,9 +601,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_helper_is_background_only_so_it_can_never_take_the_front() {
+    fn the_helper_draws_only_when_it_is_background_only() {
         // NSApplicationActivationPolicyProhibited; accessory (1) let the system activate the helper when its first panel went up
         assert_eq!(HELPER_ACTIVATION_POLICY, 2);
+        assert_eq!(policy_refusal(true, 2), None, "set and read back as prohibited: draw");
+        assert_eq!(policy_refusal(false, 2), Some(3), "the set was refused");
+        assert_eq!(policy_refusal(true, 1), Some(3), "accessory read back: could be activated");
+        assert_eq!(policy_refusal(true, 0), Some(3), "regular read back");
+        assert_eq!(policy_refusal(false, 0), Some(3));
     }
 
     #[test]
