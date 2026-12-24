@@ -2189,7 +2189,7 @@ impl<P: Platform> Engine<P> {
                 } else if let (true, Some(b), Some(a)) = (stolen && !wants_front && bring.is_none(), &before, &after) {
                     // seen by comparing the front before and after, with no sampled event to say when: name it and, where the delivery
                     // rules deskhand out, say whose doing it was
-                    o.summary = format!("{} [focus: {} came to the front while the action ran (it had been {}){}]", o.summary, self.visible_name(a), self.visible_name(b), steal_cause(o.delivery.as_deref()));
+                    o.summary = format!("{} [focus: {} came to the front while the action ran (it had been {}){}]", o.summary, self.visible_name(a), self.visible_name(b), steal_cause(o.delivery.as_deref(), action));
                 }
                 if let Some(old) = healed_from {
                     o.summary = format!("{} (healed from {old})", o.summary);
@@ -3716,9 +3716,11 @@ impl<P: Platform> Engine<P> {
 /// or an AX action) sends no key, no pointer event and no focus request, so if the app came forward during it, the app (or the
 /// accessibility provider in it) did that by itself. Empty for a delivery that could have caused it (keys, the pointer, the OS) or
 /// one nobody named.
-fn steal_cause(delivery: Option<&str>) -> &'static str {
-    match delivery {
-        Some("ax") => "; this was an accessibility call: deskhand sent no focus request, key or pointer event, so the app (or the accessibility provider in it) brought its window forward itself",
+fn steal_cause(delivery: Option<&str>, action: &Action) -> &'static str {
+    match (delivery, action) {
+        // a focus request is what it asks for: its delivery is an accessibility call, but deskhand did send a focus request
+        (_, Action::Perform(_, crate::Verb::Focus)) => "",
+        (Some("ax"), _) => "; this was an accessibility call: deskhand sent no focus request, key or pointer event, so the app (or the accessibility provider in it) brought its window forward itself",
         _ => "",
     }
 }
@@ -4504,8 +4506,22 @@ mod tests {
     #[test]
     fn a_steal_by_a_key_event_is_not_blamed_on_the_app() {
         // the note is only for an action that sent nothing the app could have reacted to by itself
-        assert!(steal_cause(Some("event")).is_empty() && steal_cause(Some("os")).is_empty() && steal_cause(None).is_empty());
-        assert!(!steal_cause(Some("ax")).is_empty());
+        let press = Action::Click(ElementId("0.0".into()));
+        assert!(steal_cause(Some("event"), &press).is_empty() && steal_cause(Some("os"), &press).is_empty() && steal_cause(None, &press).is_empty());
+        assert!(!steal_cause(Some("ax"), &press).is_empty());
+    }
+
+    #[test]
+    fn a_focus_that_brought_the_app_forward_is_not_blamed_on_the_app() {
+        // a focus verb is delivered as an accessibility call, but it IS a focus request: the cause must not say none was sent
+        let focus = Action::Perform(ElementId("0.1".into()), crate::Verb::Focus);
+        assert!(steal_cause(Some("ax"), &focus).is_empty());
+        let mut p = FakePlatform::new("TextEdit");
+        p.steal_focus = true;
+        p.steal_focus_to = Some("Notes".into());
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        let o = e.act("TextEdit", &focus).unwrap();
+        assert!(o.summary.contains("Notes came to the front while the action ran") && !o.summary.contains("no focus request"), "{}", o.summary);
     }
 
     #[test]

@@ -96,16 +96,19 @@ pub trait Uia: Send + Sync {
     fn can_value(&self, el: &El) -> bool;
     /// Replace the whole value. `ValuePattern.SetValue` does not insert.
     fn set_value(&self, el: &El, text: &str) -> Result<(), ErrorCode>;
-    /// Replace the whole text of a classic Win32 edit control with a window message (`WM_SETTEXT`) instead of the pattern. For
-    /// such a control (a plain `Edit`, a rich edit, a WinForms text box) UI Automation's own proxy brings the control's window
-    /// forward when it is asked to write (seen live, R5.2), which a background action must not do; a message to the window
-    /// reaches it where it is. `Unsupported` for anything that is not such a control, and for one that is read-only or disabled
-    /// (a message would write where the pattern refuses); `Unavailable` when the window did not take the message (a hung app, a
-    /// higher integrity level). The caller falls back to `set_value` for either.
-    fn set_text_quiet(&self, _el: &El, _text: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Replace `len` UTF-16 units from `start` (`None`: to the end of the text) of a classic Win32 edit control with `text`, by window
+    /// messages (`EM_SETSEL`, then `EM_REPLACESEL`) instead of the pattern. For such a control (a plain `Edit`, a WinForms text box)
+    /// UI Automation's own proxy brings the control's window forward when it is asked to write (seen live, R5.2), which a background
+    /// action must not do; a message to the window reaches it where it is. The caret ends after the inserted text (unlike
+    /// `WM_SETTEXT`, which puts it back at the start) and the app's own undo keeps the edit. `Unsupported` for anything that is not
+    /// such a control (a rich edit is not: it would read RTF), and for one that is read-only, a password, disabled or in a disabled
+    /// window (`input::quiet_edit_allowed`); `Unavailable` when the window did not take the messages (a hung app, a higher integrity
+    /// level). The caller falls back to `set_value` for either.
+    fn replace_text_quiet(&self, _el: &El, _start: usize, _len: Option<usize>, _text: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     /// Press a classic Win32 button by posting it `BM_CLICK`, for the same reason: UI Automation's `Invoke` on such a button
-    /// brings its window forward. Posted, not sent, so a click handler that opens a dialog does not hold the caller. Same
-    /// `Unsupported` and `Unavailable` as `set_text_quiet`.
+    /// brings its window forward. Posted, not sent, so a click handler that opens a dialog does not hold the caller, and it is
+    /// not known whether the button took it. For a check box or a radio button `BM_CLICK` is the button's own click (it toggles or
+    /// selects), which is what `Toggle` and `Select` would have done. Same `Unsupported` and `Unavailable` as `replace_text_quiet`.
     fn click_quiet(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     fn can_invoke(&self, el: &El) -> bool;
     fn invoke(&self, el: &El) -> Result<(), ErrorCode>;
@@ -771,7 +774,7 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                 }
                 let before = self.uia.value(&el).unwrap_or_default();
                 let want = format!("{before}{text}");
-                let delivery = self.write_value(&el, &want)?;
+                let delivery = self.write_range(&el, before.encode_utf16().count(), Some(0), text, &want)?;
                 let after = self.uia.value(&el).unwrap_or_default();
                 if after == want {
                     Ok(Outcome::new(format!("appended to {id}; verified"), true).with_diff(snippet(&before, 200), snippet(&after, 200)).with_delivery(delivery))
@@ -792,7 +795,7 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                     return Err(ErrorCode::Unsupported);
                 }
                 let before = self.uia.value(&el).unwrap_or_default();
-                let delivery = self.write_value(&el, text)?;
+                let delivery = self.write_range(&el, 0, None, text, text)?;
                 let after = self.uia.value(&el).unwrap_or_default();
                 if after == *text {
                     Ok(Outcome::new(format!("set {id}; verified"), true).with_diff(snippet(&before, 200), snippet(&after, 200)).with_delivery(delivery))
@@ -1028,6 +1031,12 @@ pub mod mock {
         /// A classic Win32 control with a window handle (an `Edit`, a `Button`): it takes `WM_SETTEXT` / `BM_CLICK`, and
         /// UI Automation's proxy for it brings its window forward when a pattern is called (`Mock::proxy_activates`).
         pub native: bool,
+        /// `ES_READONLY` / `IsReadOnly`: the pattern refuses to write it.
+        pub read_only: bool,
+        /// `WS_DISABLED` on the control itself.
+        pub disabled: bool,
+        /// A window or panel above it is disabled (the owner of an open modal dialog).
+        pub blocked: bool,
     }
 
     impl Default for Item {
@@ -1052,6 +1061,9 @@ pub mod mock {
                 minimized: false,
                 fixed: false,
                 native: false,
+                read_only: false,
+                disabled: false,
+                blocked: false,
             }
         }
     }
@@ -1435,6 +1447,7 @@ pub mod mock {
         fn set_value(&self, e: &El, text: &str) -> Result<(), ErrorCode> {
             self.count();
             self.proxy_pulls_forward(e);
+            if self.item(idx(e)).is_some_and(|i| i.read_only || i.disabled || i.blocked) { return Err(ErrorCode::Unavailable); } // as UI Automation refuses
             if self.swallow_sets {
                 return Ok(());
             }
@@ -1443,17 +1456,28 @@ pub mod mock {
             it.value = Some(if self.corrupt_sets { format!("{text}!") } else { text.to_string() });
             Ok(())
         }
-        fn set_text_quiet(&self, e: &El, text: &str) -> Result<(), ErrorCode> {
-            if !self.item(idx(e)).is_some_and(|i| i.native && i.can_value) { return Err(ErrorCode::Unsupported); }
+        fn replace_text_quiet(&self, e: &El, start: usize, len: Option<usize>, text: &str) -> Result<(), ErrorCode> {
+            let Some(item) = self.item(idx(e)).filter(|i| i.native && i.can_value) else { return Err(ErrorCode::Unsupported) };
+            // the same gate the real window messages go through
+            let style = (if item.password { crate::input::ES_PASSWORD } else { 0 }) | (if item.read_only { crate::input::ES_READONLY } else { 0 }) | (if item.disabled { crate::input::WS_DISABLED } else { 0 });
+            if !crate::input::quiet_edit_allowed(style, text, !item.blocked) { return Err(ErrorCode::Unsupported); }
             if self.refuse_quiet { return Err(ErrorCode::Unavailable); }
-            self.quiet_calls.lock().unwrap().push("set_text");
+            self.quiet_calls.lock().unwrap().push("replace_text");
             let mut items = self.items.lock().unwrap();
             let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
-            if !self.swallow_sets { it.value = Some(if self.corrupt_sets { format!("{text}!") } else { text.to_string() }); }
+            let old = it.value.clone().unwrap_or_default();
+            let len = len.unwrap_or_else(|| old.encode_utf16().count().saturating_sub(start));
+            let Some(new) = crate::input::splice_utf16(&old, start, len, text) else { return Err(ErrorCode::Unavailable) };
+            if !self.swallow_sets {
+                it.value = Some(if self.corrupt_sets { format!("{new}!") } else { new });
+                if it.selection.is_some() { it.selection = Some((start + text.encode_utf16().count(), 0)); } // the caret is after the new text
+            }
             Ok(())
         }
         fn click_quiet(&self, e: &El) -> Result<(), ErrorCode> {
-            if !self.item(idx(e)).is_some_and(|i| i.native && i.can_invoke) { return Err(ErrorCode::Unsupported); }
+            let Some(item) = self.item(idx(e)).filter(|i| i.native && i.can_invoke) else { return Err(ErrorCode::Unsupported) };
+            let style = if item.disabled { crate::input::WS_DISABLED } else { 0 };
+            if !crate::input::quiet_click_allowed(style, !item.blocked) { return Err(ErrorCode::Unsupported); }
             if self.refuse_quiet { return Err(ErrorCode::Unavailable); }
             self.quiet_calls.lock().unwrap().push("click");
             Ok(())
@@ -2749,7 +2773,7 @@ mod tests {
             fn value(&self, el: &El) -> Option<String> { self.0.value(el) }
             fn can_value(&self, el: &El) -> bool { self.0.can_value(el) }
             fn set_value(&self, el: &El, text: &str) -> Result<(), ErrorCode> { self.0.set_value(el, text) }
-            fn set_text_quiet(&self, el: &El, text: &str) -> Result<(), ErrorCode> { self.0.set_text_quiet(el, text) }
+            fn replace_text_quiet(&self, el: &El, start: usize, len: Option<usize>, text: &str) -> Result<(), ErrorCode> { self.0.replace_text_quiet(el, start, len, text) }
             fn click_quiet(&self, el: &El) -> Result<(), ErrorCode> { self.0.click_quiet(el) }
             fn can_invoke(&self, el: &El) -> bool { self.0.can_invoke(el) }
             fn invoke(&self, el: &El) -> Result<(), ErrorCode> { self.0.invoke(el) }

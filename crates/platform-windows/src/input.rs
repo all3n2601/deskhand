@@ -220,13 +220,31 @@ pub fn splice_utf16(old: &str, at: usize, len: usize, ins: &str) -> Option<Strin
     Some(format!("{head}{ins}{tail}"))
 }
 
-/// Whether a window class is a classic Win32 edit control that takes `WM_SETTEXT`: the system `Edit`, a rich edit (`RichEdit20W`,
-/// `RICHEDIT50W`, ...) and WinForms' own names for them (`WindowsForms10.EDIT.app.0.<hash>`, `WindowsForms10.RichEdit20W.app...`).
-/// Anything else (a WPF or XAML control, a browser field, a custom class) is written through its UI Automation pattern.
+/// Whether a window class is a classic Win32 edit control that takes text messages: the system `Edit` and WinForms' name for it
+/// (`WindowsForms10.EDIT.app.0.<hash>`). **Not a rich edit** (`RichEdit20W`, `RICHEDIT50W`, ...): its `WM_SETTEXT` and
+/// `EM_REPLACESEL` read RTF, so text that starts `{\rtf` could carry an embedded object or a hyperlink field; it goes through the
+/// pattern. Anything else (a WPF or XAML control, a browser field, a custom class) is written through its UI Automation pattern.
 pub fn quiet_edit_class(class: &str) -> bool {
     let c = class.to_ascii_lowercase();
-    if c == "edit" || c.starts_with("richedit") { return true; }
-    c.strip_prefix("windowsforms10.").is_some_and(|rest| rest.starts_with("edit.") || rest.starts_with("richedit"))
+    c == "edit" || c.strip_prefix("windowsforms10.").is_some_and(|rest| rest.starts_with("edit."))
+}
+
+/// Edit control style bits and the disabled window style, as `GetWindowLongPtrW(hwnd, GWL_STYLE)` reports them.
+pub const ES_PASSWORD: u32 = 0x20;
+pub const ES_READONLY: u32 = 0x800;
+pub const WS_DISABLED: u32 = 0x0800_0000;
+
+/// Whether a window message may replace text in an edit control with this style: never a password, never a read-only one (a message
+/// writes where the pattern refuses), never a disabled one, and never one whose window or any ancestor window up to the top-level
+/// window is disabled (`enabled_chain`: the owner of an open modal dialog, a disabled panel), nor text with a NUL (it would cut the
+/// string short at the control).
+pub fn quiet_edit_allowed(style: u32, text: &str, enabled_chain: bool) -> bool {
+    enabled_chain && style & (ES_PASSWORD | ES_READONLY | WS_DISABLED) == 0 && !text.contains('\0')
+}
+
+/// Whether a click message may be posted to a button with this style: not a disabled one, nor one in a disabled window or panel.
+pub fn quiet_click_allowed(style: u32, enabled_chain: bool) -> bool {
+    enabled_chain && style & WS_DISABLED == 0
 }
 
 /// Whether a window class is a classic Win32 button that takes `BM_CLICK`: `Button` and WinForms' `WindowsForms10.BUTTON.app...`.
@@ -424,7 +442,7 @@ mod tests {
     }
     #[test]
     fn the_classes_that_take_a_text_message_are_the_classic_edits_and_nothing_else() {
-        for c in ["Edit", "EDIT", "RichEdit20W", "RICHEDIT50W", "WindowsForms10.EDIT.app.0.34f5582_r6_ad1", "WindowsForms10.RichEdit20W.app.0.34f5582_r6_ad1"] {
+        for c in ["Edit", "EDIT", "WindowsForms10.EDIT.app.0.34f5582_r6_ad1"] {
             assert!(quiet_edit_class(c), "{c}");
         }
         for c in ["", "Button", "ComboBox", "Static", "Chrome_RenderWidgetHostHWND", "Windows.UI.Core.CoreWindow", "WindowsForms10.BUTTON.app.0.1", "WindowsForms10.Window.8.app.0.1", "Editor", "WindowsForms10.EDITOR.app.0.1", "SysTreeView32"] {
@@ -439,6 +457,27 @@ mod tests {
         }
         for c in ["", "Edit", "ButtonBar", "WindowsForms10.EDIT.app.0.1", "WindowsForms10.Window.8.app.0.1", "Windows.UI.Core.CoreWindow", "Chrome_WidgetWin_1"] {
             assert!(!quiet_button_class(c), "{c}");
+        }
+    }
+    #[test]
+    fn a_message_never_goes_to_a_password_a_read_only_or_a_disabled_edit_or_into_a_disabled_window() {
+        assert!(quiet_edit_allowed(0, "text", true));
+        assert!(quiet_edit_allowed(0x4 | 0x100, "text", true), "other style bits do not matter");
+        assert!(!quiet_edit_allowed(ES_PASSWORD, "text", true), "a password");
+        assert!(!quiet_edit_allowed(ES_READONLY, "text", true), "read-only");
+        assert!(!quiet_edit_allowed(WS_DISABLED, "text", true), "the control itself is disabled");
+        assert!(!quiet_edit_allowed(0, "text", false), "a window or panel above it is disabled (an open modal dialog's owner)");
+        assert!(!quiet_edit_allowed(0, "a\0b", true), "a NUL would cut the text short");
+        assert!(quiet_edit_allowed(0, "", true), "an empty text is fine");
+        assert!(quiet_click_allowed(0, true));
+        assert!(!quiet_click_allowed(WS_DISABLED, true), "a disabled button");
+        assert!(!quiet_click_allowed(0, false), "a button under a disabled window or panel");
+    }
+
+    #[test]
+    fn a_rich_edit_never_takes_the_message_because_its_text_message_reads_rtf() {
+        for c in ["RichEdit20W", "RichEdit20A", "RICHEDIT50W", "RichEditD2DPT", "WindowsForms10.RichEdit20W.app.0.34f5582_r6_ad1", "WindowsForms10.RICHEDIT50W.app.0.1"] {
+            assert!(!quiet_edit_class(c), "{c}");
         }
     }
 }

@@ -323,3 +323,5 @@ None uses `quit_app` or a pointer action, none runs a shell, types a secret or m
 2. `deskhand recipe validate ./my-recipe.toml`.
 3. Put it in `~/.config/deskhand/recipes/<name>.toml` (or in `./recipes/`, which then needs `--trust-project-recipes` or `--recipe-dir ./recipes` to run, and may not reuse a built-in's name), and `deskhand recipe run <name> --param ... --dry-run`.
 4. Run it for real against a scratch document with `--allow <the app>` and, if it presses buttons, `--risky deny`.
+
+**Windows: a `focus` step needs the app in front.** `perform` `focus` (UI Automation `SetFocus`) brings the app's window forward, so on Windows it answers `foreground_required` for an app that is not in front, unless the run has a `--foreground` rule that brings it forward for that one step. A recipe that focuses a field and then types therefore stops at the `focus` step when the app is in the background; to write into a plain edit field in the background use `set_value` or `append_text` with the field's id (no focus needed). See `docs/focus.md`.
