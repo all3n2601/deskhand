@@ -663,19 +663,21 @@ fn the_other_finder_recipes_and_the_picker_recipes_mark_nothing_risky() {
 }
 
 #[test]
-fn finder_rename_marks_the_return_that_renames_and_the_gate_refuses_it_before_the_name_changes() {
+fn finder_rename_marks_rename_and_its_return_and_the_gate_refuses_before_rename_mode() {
     let r = recipe("finder-rename");
     let mut a = finder_args();
     a.insert("new_name".into(), "final.txt".into());
     let marked: Vec<_> = r.steps.iter().enumerate().filter(|(_, s)| s.risky).map(|(i, s)| (i + 1, s.tool.as_str(), s.fields.get("key").cloned())).collect();
-    assert_eq!(marked, vec![(7, "press_key", Some(serde_json::json!("Return")))], "exactly the committing Return is marked");
+    assert_eq!(marked, vec![(5, "menu_action", None), (7, "press_key", Some(serde_json::json!("Return")))], "File > Rename and the committing Return are marked");
     assert!(r.steps.iter().all(|s| s.when.is_none()), "no parameter can drop the marked step");
-    assert_eq!(r.expand(&a).unwrap().risky_steps(), vec![7]);
+    assert_eq!(r.expand(&a).unwrap().risky_steps(), vec![5, 7]);
     for (mode, code) in [(RiskyMode::Deny, "risky_blocked"), (RiskyMode::Ask, "approval_denied")] {
         let mut b = Local(Engine::new(FakeDesktop::new().with("Finder", scripted_platform("finder-rename", "Finder")), Policy::deny(vec![])).with_risky(mode));
         let out = run(&mut b, &r, &a, false).unwrap();
-        assert!(out.is_error && out.text.contains(code) && out.text.contains("stopped at step 7 of 7"), "{mode:?}: {}", out.text);
-        // (the fake edits the name field as it is typed; Finder renames only on the Return refused here)
+        // refused at File > Rename, before Finder is in rename mode: nothing typed, nothing left to commit
+        assert!(out.is_error && out.text.contains(code) && out.text.contains("stopped at step 5 of 7"), "{mode:?}: {}", out.text);
+        assert!(!out.text.contains("6. type_text"), "{mode:?}: {}", out.text);
+        assert!(still_there(&b), "{mode:?}: the item keeps its name");
     }
     let mut b = Local(Engine::new(FakeDesktop::new().with("Finder", scripted_platform("finder-rename", "Finder")), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
     let out = run(&mut b, &r, &a, false).unwrap();

@@ -35,9 +35,12 @@ tool = "press_key"
 key = "Return"
 expect = { element_absent = { role = "AXTextField", text = "{{folder}}/{{name}}" }, element_exists = { role = "AXTextField", text = "{{name}}", selected = true, exact = true } }
 
+# marked as well as the Return: a refusal here comes before Finder is in rename mode (a typed but uncommitted name
+# would be committed by Finder when focus moves away)
 [[steps]]
 tool = "menu_action"
 path = ["File", "Rename"]
+risky = true
 
 [[steps]]
 tool = "type_text"
