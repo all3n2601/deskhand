@@ -93,9 +93,9 @@ impl LiveServices {
         end(&mut d.child);
         // keep its log and audit log with the evidence, the scratch directory goes next
         let logs = self.results.join("logs");
-        let _ = std::fs::create_dir_all(&logs);
+        if let Err(e) = super::kept_dir(&logs) { return Ok(format!("stopped pid {}; its logs were not kept: {e}", d.child.id())); }
         for f in [&d.log, &d.audit] {
-            if let Some(n) = f.file_name() { let _ = std::fs::copy(f, logs.join(n)); }
+            if let (Some(n), Ok(bytes)) = (f.file_name(), std::fs::read(f)) { let _ = super::write_kept(&logs.join(n), &bytes, false); }
         }
         Ok(format!("stopped pid {}; its log and audit log were copied to {}", d.child.id(), logs.display()))
     }

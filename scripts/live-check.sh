@@ -40,12 +40,16 @@ fi
 # Chrome for Testing from Playwright's cache, for the browser checks (they skip themselves without it)
 if [ -z "${DESKHAND_CHROME:-}" ]; then
   cache="$HOME/Library/Caches/ms-playwright"
-  for d in $(ls -d "$cache"/chromium-[0-9]* 2>/dev/null | sort -r); do
+  # a glob, never `ls` in a $(...): paths with spaces stay whole. The glob comes sorted, so the last match is the newest build
+  found=""
+  for d in "$cache"/chromium-[0-9]*; do
+    [ -e "$d" ] || continue
     for arch in chrome-mac-arm64 chrome-mac chrome-mac-x64; do
       c="$d/$arch/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-      if [ -x "$c" ]; then DESKHAND_CHROME="$c"; break 2; fi
+      if [ -x "$c" ]; then found="$c"; break; fi
     done
   done
+  if [ -n "$found" ]; then DESKHAND_CHROME="$found"; fi
 fi
 if [ -n "${DESKHAND_CHROME:-}" ]; then
   export DESKHAND_CHROME

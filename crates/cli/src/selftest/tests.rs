@@ -742,8 +742,10 @@ fn small_parsers() {
 
 // ---------------------------------------------------------------- r4.5: the kit's own secure field
 
-fn secret_world(leak: bool) -> (FakeSvc, Scratch, String) {
-    let base = tmp_path(if leak { "secret-leak" } else { "secret" });
+fn secret_world(leak: bool) -> (FakeSvc, Scratch, String) { secret_world_in(if leak { "secret-leak" } else { "secret" }, leak) }
+
+fn secret_world_in(name: &str, leak: bool) -> (FakeSvc, Scratch, String) {
+    let base = tmp_path(name);
     std::fs::create_dir_all(&base).unwrap();
     let s = Scratch::create(&base.join(format!("dh-selftest-{TOKEN}")), TOKEN).unwrap();
     let secret = s.secret().unwrap();
@@ -971,4 +973,51 @@ fn a_subprocess_output_is_kept_to_a_bound_and_the_rest_is_drained() {
     assert_eq!(r.position(), MAX_CAPTURE * 3 + 7, "read to the end, so the child never blocks on a full pipe");
     let out = CmdOut { stdout: "noise\n{\"a\": 1}\nskipped: no Chrome\n".into(), ..CmdOut::default() };
     assert_eq!((out.last_line(), out.json_line()), ("skipped: no Chrome", Some(json!({"a": 1}))));
+}
+
+// ---------------------------------------------------------------- the results directory: owner-only, never through a link
+
+#[cfg(unix)]
+#[test]
+fn the_results_directory_is_owner_only_and_never_a_link_and_evidence_never_goes_through_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp("kept");
+    std::fs::create_dir_all(&*d).unwrap();
+    let r = d.join("new").join("results");
+    prepare_results(&r).unwrap();
+    assert_eq!(std::fs::metadata(&r).unwrap().permissions().mode() & 0o777, 0o700, "a new results directory is owner-only");
+    // a --results that is a symbolic link is refused, and nothing is written where it points
+    let elsewhere = d.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let link = d.join("link");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    assert!(prepare_results(&link).unwrap_err().contains("symbolic link"));
+    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing written through the link");
+    // an evidence file that is a link is not followed
+    let target = d.join("target.txt");
+    std::fs::write(&target, "keep me").unwrap();
+    std::os::unix::fs::symlink(&target, r.join("a-pass.json")).unwrap();
+    let res = CheckResult {
+        id: "a-pass".into(), rows: vec![], title: String::new(), status: Status::Pass, reason: String::new(), started_unix_ms: 0, duration_ms: 0,
+        front_before: None, front_after: None, foreground_steps: 0, evidence: Default::default(), calls: vec![], build: "b".into(),
+    };
+    assert!(write_result(&r, &res).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+    // a new evidence file is owner-only
+    write_result(&r, &CheckResult { id: "b-new".into(), ..res }).unwrap();
+    assert_eq!(std::fs::metadata(r.join("b-new.json")).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn the_secret_check_needs_the_unbound_name_refused_by_the_policy() {
+    let (mut svc, s, _) = secret_world_in("secret-unbound", false);
+    let inner = svc.handler.clone();
+    svc.handler = Rc::new(RefCell::new(move |name: &str, a: &Value| {
+        if name == "type_secret" && a["name"] == "not_bound" { Reply::err("error: not_found: no such element") } else { (inner.borrow_mut())(name, a) }
+    }));
+    let desk = svc.session("x").unwrap();
+    let c = registry().into_iter().find(|c| c.id == "r4.5-type-secret").unwrap();
+    let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None, include_real_daemon: false };
+    let v = (c.run)(&mut ctx);
+    assert_eq!(v.status, Status::Fail, "any error is not the policy refusal: {}", v.reason);
 }

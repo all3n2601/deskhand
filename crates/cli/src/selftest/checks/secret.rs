@@ -95,7 +95,7 @@ fn field(ctx: &mut Ctx, secret: &str) -> Step<Verdict> {
     let matched = out.stdout.trim_end_matches('\n') == secret;
     let leaked_answer = ctx.calls.iter().any(|c| c["answer"].as_str().is_some_and(|a| a.contains(secret)));
     let leaked_audit = std::fs::read_to_string(&audit).map(|a| a.contains(secret)).unwrap_or(false);
-    let ok = unbound.error && !typed.error && matched && !leaked_answer && !leaked_audit && !reread.contains(secret);
+    let ok = unbound.error && unbound.says("policy_blocked") && !typed.error && matched && !leaked_answer && !leaked_audit && !reread.contains(secret);
     Ok(Verdict::check(ok, "the secret reached the scratch secure field; no answer, read or audit line held it; an unbound name was refused",
         format!("typed: {}; field holds the secret: {matched}; leaked in an answer: {leaked_answer}, in the audit log: {leaked_audit}; unbound refused: {}; focus: {}",
             super::screen::first_line(&typed.text), unbound.error, super::screen::first_line(&focus.text)))

@@ -157,17 +157,50 @@ pub fn preflight(o: &Opts, macos: bool, front: Option<&str>, textedit_running: b
     Ok(())
 }
 
-/// Make sure the results directory is ours (empty or marked), and read the results of earlier sittings.
+/// Write a file the kit keeps (evidence, summary, logs): never through a symbolic link, owner-only when it is new.
+pub fn write_kept(p: &Path, data: &[u8], append: bool) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other(format!("{} is a symbolic link: the kit does not write through one", p.display())));
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true);
+    if append { o.append(true); } else { o.truncate(true); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW: a link put there between the check above and this open is refused too
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    o.open(p)?.write_all(data)
+}
+
+/// A directory the kit keeps files in: made owner-only (0700) when it is new; never a symbolic link.
+pub fn kept_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symbolic link: the kit writes its evidence only into a real directory (name the directory itself)", dir.display())),
+        Ok(m) if !m.is_dir() => Err(format!("{} is not a directory", dir.display())),
+        Ok(_) => Ok(()),
+        Err(_) => {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            b.create(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+        }
+    }
+}
+
+/// Make sure the results directory is ours (empty or marked, and not a symbolic link), and read the results of earlier sittings.
 pub fn prepare_results(dir: &Path) -> Result<Vec<CheckResult>, String> {
-    if dir.exists() {
+    let existed = std::fs::symlink_metadata(dir).is_ok();
+    kept_dir(dir)?;
+    if existed {
         let mut entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         if entries.next().is_some() && !dir.join(MARKER).exists() {
             return Err(format!("{} is not empty and is not a selftest results directory: name another with --results", dir.display()));
         }
-    } else {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    std::fs::write(dir.join(MARKER), "deskhand selftest results\n").map_err(|e| format!("cannot write in {}: {e}", dir.display()))?;
+    write_kept(&dir.join(MARKER), b"deskhand selftest results\n", false).map_err(|e| format!("cannot write in {}: {e}", dir.display()))?;
     let mut out = vec![];
     for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
         let p = e.path();
@@ -396,10 +429,8 @@ fn finish(o: &Opts, svc: &mut dyn Services, sitting: &mut Sitting, out: &mut dyn
     }
     if sitting.cleanup.is_empty() { let _ = writeln!(out, "  nothing to clean up (nothing was created or started)"); }
     if let Some(h) = resume_hint(sitting) { let _ = writeln!(out, "\n{h}"); }
-    if let Err(e) = std::fs::write(o.results.join("summary.md"), summary(sitting)) { let _ = writeln!(out, "cannot write summary.md: {e}"); }
-    if let Ok(mut runs) = std::fs::OpenOptions::new().create(true).append(true).open(o.results.join("runs.jsonl")) {
-        let _ = writeln!(runs, "{}", sitting_json(sitting));
-    }
+    if let Err(e) = write_kept(&o.results.join("summary.md"), summary(sitting).as_bytes(), false) { let _ = writeln!(out, "cannot write summary.md: {e}"); }
+    if let Err(e) = write_kept(&o.results.join("runs.jsonl"), format!("{}\n", sitting_json(sitting)).as_bytes(), true) { let _ = writeln!(out, "cannot write runs.jsonl: {e}"); }
     let _ = writeln!(out, "\nfront app: {} at the start, {} at the end{}", sitting.front_start.as_deref().unwrap_or("?"), sitting.front_end.as_deref().unwrap_or("?"),
         if sitting.front_start == sitting.front_end { "" } else { " (CHANGED)" });
     let _ = writeln!(out, "summary: {}", o.results.join("summary.md").display());
@@ -522,7 +553,7 @@ pub fn run_one(c: &Check, svc: &mut dyn Services, scratch: Option<&Scratch>, fg_
 
 pub fn write_result(dir: &Path, r: &CheckResult) -> Result<(), String> {
     let p = dir.join(format!("{}.json", r.id));
-    std::fs::write(&p, serde_json::to_string_pretty(&r.to_json()).unwrap_or_default()).map_err(|e| format!("cannot write {}: {e}", p.display()))
+    write_kept(&p, serde_json::to_string_pretty(&r.to_json()).unwrap_or_default().as_bytes(), false).map_err(|e| format!("cannot write {}: {e}", p.display()))
 }
 
 fn sitting_json(s: &Sitting) -> Value {

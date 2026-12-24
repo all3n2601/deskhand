@@ -104,7 +104,9 @@ extension's debugger switch, which the kit does not turn on.
 
 ## Results
 
-`deskhand-selftest-results/` (or `--results`, `DESKHAND_RESULTS`):
+`deskhand-selftest-results/` (or `--results`, `DESKHAND_RESULTS`). A new results directory is owner-only (0700), and so is
+each file the kit writes there (0600). The kit refuses a `--results` that is a symbolic link, and never writes through a link
+inside it:
 
 - `<check-id>.json`, one per check, schema `deskhand.selftest.result/1`: `id`, `rows` (roadmap rows), `title`, `status`
   (`pass`/`fail`/`skip`), `reason`, `started_unix_ms`, `duration_ms`, `front_before`, `front_after`, `foreground_steps` (yeses),
