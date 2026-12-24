@@ -217,48 +217,53 @@ pub(crate) fn bgrx_to_bgra(mut data: Vec<u8>, w: u16, h: u16) -> Option<Vec<u8>>
     Some(data)
 }
 
-/// Rectangles (root coordinates) of `area` that other windows cover, as `(x, y, w, h)` relative to `area`'s corner: what
-/// `blank` paints over. `above` are the outer rectangles of the windows stacked above the pictured one.
-pub(crate) fn covered(area: (i16, i16, u16, u16), above: &[Bounds]) -> Vec<(u32, u32, u32, u32)> {
-    let (ax, ay, aw, ah) = (i64::from(area.0), i64::from(area.1), i64::from(area.2), i64::from(area.3));
-    above.iter().filter_map(|b| {
-        let x0 = i64::from(b.x).max(ax);
-        let y0 = i64::from(b.y).max(ay);
-        let x1 = (i64::from(b.x) + i64::from(b.w.max(0))).min(ax + aw);
-        let y1 = (i64::from(b.y) + i64::from(b.h.max(0))).min(ay + ah);
-        (x1 > x0 && y1 > y0).then(|| ((x0 - ax) as u32, (y0 - ay) as u32, (x1 - x0) as u32, (y1 - y0) as u32))
-    }).collect()
+/// The most rectangles a picture is cut by (the windows above it, or one SHAPE region): more is refused rather than processed,
+/// so a window with a pathological shape cannot make a capture slow.
+pub const MAX_RECTS: usize = 4096;
+
+/// What a capture read under the grab, before any pixel is touched.
+struct Raw {
+    clip: (i16, i16, u16, u16),
+    data: Vec<u8>,
+    above: Vec<Bounds>,
+    masks: Vec<Vec<Bounds>>,
 }
 
-/// Paint the rectangles opaque black in a `w`-pixel-wide BGRA picture, so another window's pixels never leave `capture`.
-pub(crate) fn blank(bgra: &mut [u8], w: u32, rects: &[(u32, u32, u32, u32)]) {
-    let w = w as usize;
-    for &(x, y, rw, rh) in rects {
-        for row in y as usize..(y + rh) as usize {
-            let (a, b) = ((row * w + x as usize) * 4, (row * w + (x + rw) as usize) * 4);
-            if b > bgra.len() { break; }
-            for px in bgra[a..b].as_chunks_mut::<4>().0 { *px = [0, 0, 0, 0xff]; }
+/// How many of `rects` (root coordinates) cover each pixel of a `clip`-sized picture: per row, +1 where a rectangle starts
+/// and -1 where it ends, then a running sum. Linear in the picture and in the rectangles' heights.
+fn coverage(clip: (i16, i16, u16, u16), rects: &[Bounds]) -> Vec<u32> {
+    let (cx, cy, cw, ch) = (i64::from(clip.0), i64::from(clip.1), i64::from(clip.2), i64::from(clip.3));
+    let w = cw as usize;
+    let mut diff = vec![0i32; (w + 1) * ch as usize];
+    for r in rects {
+        let x0 = (i64::from(r.x) - cx).clamp(0, cw);
+        let x1 = (i64::from(r.x) + i64::from(r.w.max(0)) - cx).clamp(0, cw);
+        let y0 = (i64::from(r.y) - cy).clamp(0, ch);
+        let y1 = (i64::from(r.y) + i64::from(r.h.max(0)) - cy).clamp(0, ch);
+        if x1 <= x0 { continue; }
+        for row in y0 as usize..y1 as usize {
+            diff[row * (w + 1) + x0 as usize] += 1;
+            diff[row * (w + 1) + x1 as usize] -= 1;
         }
     }
+    let mut out = Vec::with_capacity(w * ch as usize);
+    for row in diff.chunks_exact(w + 1) {
+        let mut n = 0i32;
+        for d in &row[..w] { n += d; out.push(n.max(0) as u32); }
+    }
+    out
 }
 
-/// Paint black every pixel of a `clip`-sized BGRA picture (root coordinates `clip`) that is outside any of `masks`: each mask
-/// is a union of rectangles (root coordinates) and a pixel is kept only if every mask holds it. A mask that holds the whole
-/// picture costs nothing.
-pub(crate) fn blank_outside(bgra: &mut [u8], clip: (i16, i16, u16, u16), masks: &[Vec<Bounds>]) {
-    let (cx, cy, cw, ch) = (i32::from(clip.0), i32::from(clip.1), i32::from(clip.2), i32::from(clip.3));
-    let holds = |r: &Bounds, x: i32, y: i32| x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
-    let whole = |m: &Vec<Bounds>| m.iter().any(|r| r.x <= cx && r.y <= cy && r.x + r.w >= cx + cw && r.y + r.h >= cy + ch);
-    let masks: Vec<&Vec<Bounds>> = masks.iter().filter(|m| !whole(m)).collect();
-    if masks.is_empty() { return; }
-    for py in 0..ch {
-        for px in 0..cw {
-            let (x, y) = (cx + px, cy + py);
-            if masks.iter().all(|m| m.iter().any(|r| holds(r, x, y))) { continue; }
-            let i = ((py * cw + px) * 4) as usize;
-            if let Some(p) = bgra.get_mut(i..i + 4) { p.copy_from_slice(&[0, 0, 0, 0xff]); }
-        }
+/// Which pixels of a `clip`-sized picture may be kept: none that a window in `above` covers, and only those every mask (a
+/// union of rectangles: the window's and its ancestors' rectangles and SHAPE regions) holds. `None` when there are more than
+/// `MAX_RECTS` rectangles in `above` or in one mask.
+pub(crate) fn keep_mask(clip: (i16, i16, u16, u16), above: &[Bounds], masks: &[Vec<Bounds>]) -> Option<Vec<bool>> {
+    if above.len() > MAX_RECTS || masks.iter().any(|m| m.len() > MAX_RECTS) { return None; }
+    let mut keep: Vec<bool> = coverage(clip, above).into_iter().map(|n| n == 0).collect();
+    for m in masks {
+        for (k, n) in keep.iter_mut().zip(coverage(clip, m)) { if n == 0 { *k = false; } }
     }
+    Some(keep)
 }
 
 impl X11 {
@@ -347,16 +352,22 @@ impl X11 {
         let layout = self.layout().ok_or(ErrorCode::Unsupported)?;
         if !layout.is_bgrx() { return Err(ErrorCode::Unsupported); }
         let screen = self.conn.setup().roots.get(self.screen).ok_or(ErrorCode::Unavailable)?;
-        // Nothing on the screen may change between the checks and the read: the server is grabbed (other clients wait, for one
-        // image) and let go on every path.
+        // Nothing on the screen may change between the checks and the read: the server is grabbed (other clients wait) for the
+        // requests only, and let go on every path before any pixel is touched here.
         self.conn.grab_server().map_err(|_| ErrorCode::Unavailable)?;
         let r = self.capture_grabbed(window, area, screen.width_in_pixels, screen.height_in_pixels);
         let _ = self.conn.ungrab_server();
         let _ = self.conn.flush();
-        r
+        let raw = r?;
+        let (x, y, w, h) = raw.clip;
+        let mut bgra = bgrx_to_bgra(raw.data, w, h).ok_or(ErrorCode::Unavailable)?;
+        // another window over it, or anything outside the window's own region, is painted black (see `keep_mask`)
+        let keep = keep_mask(raw.clip, &raw.above, &raw.masks).ok_or(ErrorCode::Unsupported)?;
+        for (px, k) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(keep) { if !k { *px = [0, 0, 0, 0xff]; } }
+        Ok((Bounds::new(i32::from(x), i32::from(y), i32::from(w), i32::from(h)), w, h, bgra))
     }
 
-    fn capture_grabbed(&self, window: u32, area: Bounds, sw: u16, sh: u16) -> Result<(Bounds, u16, u16, Vec<u8>), deskhand_core::ErrorCode> {
+    fn capture_grabbed(&self, window: u32, area: Bounds, sw: u16, sh: u16) -> Result<Raw, deskhand_core::ErrorCode> {
         use deskhand_core::ErrorCode;
         // the window must be on the screen (mapped, its frame too) and where the caller saw it, before and after the read: a
         // window that was unmapped, moved or resized would make the rectangle someone else's pixels
@@ -371,19 +382,14 @@ impl X11 {
         here()?;
         let clip = clip_to_screen(area, sw, sh).ok_or(ErrorCode::NotFound)?;
         let top = self.top_level(window).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
-        let before = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
+        let mut above = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
         let (x, y, w, h) = clip;
         let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(|_| ErrorCode::Unavailable)?;
         // what came over the window while it was read is taken out too; a window that went away cannot be told apart
-        let after = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
+        above.extend(self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?);
         here()?;
-        let mut bgra = bgrx_to_bgra(reply.data, w, h).ok_or(ErrorCode::Unavailable)?;
-        let mut over = covered(clip, &before);
-        over.extend(covered(clip, &after));
-        blank(&mut bgra, u32::from(w), &over);
         let masks = self.visible_masks(window, top).map_err(|_| ErrorCode::Unavailable)?;
-        blank_outside(&mut bgra, clip, &masks);
-        Ok((Bounds::new(i32::from(x), i32::from(y), i32::from(w), i32::from(h)), w, h, bgra))
+        Ok(Raw { clip, data: reply.data, above, masks })
     }
 }
 
@@ -413,29 +419,23 @@ mod tests {
     }
 
     #[test]
-    fn what_lies_over_the_window_is_cut_to_the_picture_and_painted_black() {
-        let area = (100i16, 50i16, 200u16, 100u16);
-        // one window over the right half and below the picture, one wholly elsewhere, one with no size
-        let above = [Bounds::new(250, 120, 300, 300), Bounds::new(900, 900, 10, 10), Bounds::new(120, 60, 0, 40)];
-        assert_eq!(covered(area, &above), vec![(150, 70, 50, 30)]);
-        assert_eq!(covered(area, &[Bounds::new(0, 0, 1000, 1000)]), vec![(0, 0, 200, 100)], "covered all over");
-        let mut px = vec![9u8; 3 * 2 * 4];
-        blank(&mut px, 3, &[(1, 0, 2, 1)]);
-        assert_eq!(px, [[9, 9, 9, 9], [0, 0, 0, 255], [0, 0, 0, 255], [9, 9, 9, 9], [9, 9, 9, 9], [9, 9, 9, 9]].concat());
-    }
-
-    #[test]
-    fn what_is_outside_the_windows_own_region_is_painted_black() {
-        let px = |b: &[u8], x: usize, y: usize| b[(y * 4 + x) * 4];
-        // a 4x2 picture at (10, 20); the frame is the left three columns, and a shape keeps only the top row of those
-        let mut b = vec![9u8; 4 * 2 * 4];
-        blank_outside(&mut b, (10, 20, 4, 2), &[vec![Bounds::new(10, 20, 3, 2)], vec![Bounds::new(0, 0, 13, 21)], vec![Bounds::new(0, 0, 100, 100)]]);
-        assert_eq!((px(&b, 0, 0), px(&b, 2, 0), px(&b, 3, 0)), (9, 9, 0), "outside the frame");
-        assert_eq!((px(&b, 0, 1), px(&b, 2, 1)), (0, 0), "outside the shape");
-        // masks that hold the whole picture change nothing
-        let mut b = vec![9u8; 4 * 2 * 4];
-        blank_outside(&mut b, (10, 20, 4, 2), &[vec![Bounds::new(0, 0, 100, 100)], vec![Bounds::new(5, 5, 2, 2), Bounds::new(10, 20, 4, 2)]]);
-        assert!(b.iter().all(|v| *v == 9));
+    fn windows_above_and_what_is_outside_the_windows_region_are_not_kept() {
+        let clip = (10i16, 20i16, 4u16, 2u16); // a 4x2 picture at (10, 20)
+        let at = |k: &[bool], x: usize, y: usize| k[y * 4 + x];
+        // a window over the right two columns (and far past the picture)
+        let k = keep_mask(clip, &[Bounds::new(12, 0, 1000, 1000)], &[]).unwrap();
+        assert_eq!(k, vec![true, true, false, false, true, true, false, false]);
+        // the frame is the left three columns, a shape keeps only the top row; a mask that holds everything changes nothing
+        let k = keep_mask(clip, &[], &[vec![Bounds::new(10, 20, 3, 2)], vec![Bounds::new(0, 0, 13, 21)], vec![Bounds::new(0, 0, 100, 100)]]).unwrap();
+        assert_eq!((at(&k, 0, 0), at(&k, 2, 0), at(&k, 3, 0), at(&k, 0, 1)), (true, true, false, false));
+        // a mask of two rectangles is their union; overlapping rectangles count once
+        let k = keep_mask(clip, &[], &[vec![Bounds::new(10, 20, 2, 2), Bounds::new(11, 20, 3, 1)]]).unwrap();
+        assert_eq!(k, vec![true, true, true, true, true, true, false, false]);
+        // a window above with no size, or wholly elsewhere, covers nothing
+        assert!(keep_mask(clip, &[Bounds::new(11, 20, 0, 5), Bounds::new(900, 900, 5, 5)], &[]).unwrap().iter().all(|k| *k));
+        // too many rectangles: refused, not processed
+        assert!(keep_mask(clip, &vec![Bounds::new(0, 0, 1, 1); MAX_RECTS + 1], &[]).is_none());
+        assert!(keep_mask(clip, &[], &[vec![Bounds::new(0, 0, 1, 1); MAX_RECTS + 1]]).is_none());
     }
 
     #[test]
