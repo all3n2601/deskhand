@@ -6,6 +6,9 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+### Merged 24 December 2026 after the fifth update: #181
+- **Security audit fixes** (#181). Window leases are judged as reads (a denied app's window titles and whether it runs no longer leak; `lease.list` from a session is filtered), a person's window hold is widened instead of dropped when a second window shares its title (audit record `lease.window_widened`; an agent's ambiguous lease is dropped), the Linux window write re-checks the window it resolved, and `open_resource`, `file_picker_choose` and `browser_upload_file` refuse the secrets vault, the audit log and its rotated files, the record folder and the `audit export` targets with the same answer whether or not the path exists. Fakes, pure functions and CI only. Limits: hard links to a recording made outside the record folder are not caught on any platform and no hard links on Windows; a client that never opens a session is treated as the person.
+
 ### Merged 23 and 24 December 2026, #162 to #180 (24 December 2026)
 Eighteen squash merges after the previous consolidation (#168 was closed by a bad push and replaced by #178). Per-row credit is in [docs/roadmap.md](docs/roadmap.md) section 12. **Where each thing ran is stated with it: almost nothing below has met a person's own desktop, browser, notification centre, certificate or registry.** Fakes means the fake platform or a scripted client, CI means a GitHub-hosted runner (not a real desktop).
 
