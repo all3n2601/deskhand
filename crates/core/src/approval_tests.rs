@@ -829,6 +829,8 @@ fn selecting_a_tab_names_the_tab_and_binds_the_approval_to_it() {
     assert_eq!(e.capability(&sel).unwrap_err(), ErrorCode::ApprovalRequired);
     let n = e.take_approval_notice().unwrap();
     assert!(n.summary.contains("Bank login") && n.summary.contains("bank.example") && !n.summary.contains("token"), "{}", n.summary);
+    // the host is quoted, so a reader that drops quoted values (a notification) drops it too, a one-word host included
+    assert!(n.summary.contains(r#"on "bank.example""#), "{}", n.summary);
     e.decide_approval(&n.id, true, "approver-1").unwrap();
     *e.platform.1.borrow_mut() = "Something else".into();
     assert_eq!(e.capability(&sel).unwrap_err(), ErrorCode::ApprovalRequired, "tab 3 is a different page now: a new request");

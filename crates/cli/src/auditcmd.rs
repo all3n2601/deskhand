@@ -93,15 +93,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
     false
 }
 
-/// Refuse an output path that is the audit log itself, one of its rotated files, or the other output: writing it would
-/// replace the record being exported. Without `force`, refuse one that already exists (before the export is read;
+/// Whether `t` names, in the log's own folder, a file the log uses or will use: a rotated file to come (`<log>.<digits>`,
+/// which the next rotation would take over, or which `audit export` would read as part of the log) or the writer's lock
+/// (`.<log>.lock`). By name, so it holds before the file exists and whatever is there now.
+fn reserved_name(log_path: &Path, t: &Path) -> bool {
+    let dir = |p: &Path| std::fs::canonicalize(match p.parent() { Some(d) if !d.as_os_str().is_empty() => d, _ => Path::new(".") }).ok();
+    let (Some(log_name), Some(name)) = (log_path.file_name(), t.file_name()) else { return false };
+    let (log_name, name) = (log_name.to_string_lossy(), name.to_string_lossy());
+    if dir(log_path).is_none() || dir(log_path) != dir(t) { return false; }
+    let rotated = name.strip_prefix(&format!("{log_name}.")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    rotated || *name == format!(".{log_name}.lock")
+}
+
+/// Refuse an output path that is the audit log itself, one of its rotated files (or a name a rotation will use), its lock
+/// file, or the other output: writing it would replace the record being exported. `--force` does not change that. Without `force`, refuse one that already exists (before the export is read;
 /// `commit` refuses it again if it appears meanwhile).
 fn check_targets(log_path: &Path, out: Option<&Path>, proof: Option<&Path>, force: bool) -> Result<(), String> {
     let logs = deskhand_rpc::audit_log_files(log_path);
     for (flag, t) in [("--out", out), ("--proof", proof)] {
         let Some(t) = t else { continue };
-        if same_file(t, log_path) || logs.iter().any(|l| same_file(t, l)) {
-            return Err(format!("{flag} {} is the audit log (or one of its rotated files): writing it would destroy what is exported. Choose another file", t.display()));
+        if same_file(t, log_path) || logs.iter().any(|l| same_file(t, l)) || reserved_name(log_path, t) {
+            return Err(format!("{flag} {} is the audit log, one of its rotated files (one to come included) or its lock file: writing it would destroy what is exported or confuse the next rotation. Choose another file", t.display()));
         }
         if !force && std::fs::symlink_metadata(t).is_ok() {
             return Err(format!("{flag} {} already exists: pass --force to replace it", t.display()));

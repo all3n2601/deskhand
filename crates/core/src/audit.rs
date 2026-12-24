@@ -237,7 +237,8 @@ impl ChainProof {
 
 pub const CSV_HEADER: &str = "seq,ts_ms,session,event,app,detail,result,prev,hash";
 
-/// Format one CSV cell per RFC 4180. When `neutralize_formula` is true, text cells starting with
+/// Format one CSV cell per RFC 4180 (every column of an export neutralizes; `false` is for a caller's own known-safe text).
+/// When `neutralize_formula` is true, text cells starting with
 /// `=`, `+`, `-`, `@`, `\t`, or `\r` are prefixed with `'` so spreadsheet apps never evaluate them
 /// as formulas.
 pub fn csv_field(s: &str, neutralize_formula: bool) -> String {
@@ -266,8 +267,10 @@ pub fn format_csv_row(line: &ExportedLine) -> String {
         csv_field(r.app.as_deref().unwrap_or(""), true),
         csv_field(r.detail.as_deref().unwrap_or(""), true),
         csv_field(&r.result, true),
-        csv_field(r.prev.as_deref().unwrap_or(""), false),
-        csv_field(&line.hash, false),
+        // a valid hash is hex and never starts with a formula sign, so this changes nothing on an intact chain; on a broken
+        // one exported with --allow-broken, `prev` is whatever the file held
+        csv_field(r.prev.as_deref().unwrap_or(""), true),
+        csv_field(&line.hash, true),
     ]
     .join(",")
 }
@@ -448,6 +451,20 @@ mod export_tests {
             assert!(got.starts_with("'") || got.starts_with("\"'"), "{dangerous:?} -> {got:?}");
         }
         assert_eq!(csv_field("-raw", false), "-raw");
+    }
+
+    #[test]
+    fn a_csv_export_neutralizes_the_prev_and_hash_columns_too() {
+        // a broken chain exported with --allow-broken carries whatever `prev` the file held
+        // (mutation check: `csv_field(prev, false)` and the formula reaches the spreadsheet)
+        let l = line(2, 200, Some("=HYPERLINK(\"http://x\")"), Some("ok"));
+        let row = format_csv_row(&l);
+        let cells: Vec<&str> = row.rsplitn(2, ",").collect();
+        assert!(row.contains("\"'=HYPERLINK(\"\"http://x\"\")\""), "{row}");
+        assert!(!cells[0].starts_with('='), "{row}");
+        // an intact chain's hex hashes are unchanged
+        let ok = line(1, 100, Some(&"0".repeat(64)), Some("ok"));
+        assert!(format_csv_row(&ok).ends_with(&format!("{},{}", "0".repeat(64), ok.hash)));
     }
 
     #[test]

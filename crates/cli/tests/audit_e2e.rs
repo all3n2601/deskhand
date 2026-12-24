@@ -281,8 +281,12 @@ fn export_never_writes_over_the_log_it_exports() {
         ("--out", dotted.clone()),
         ("--proof", log.clone()),
         ("--out", dir.join("audit.jsonl.1")),
+        // names the log will use, even when nothing is there yet, and its lock file (mutation check: drop `reserved_name`)
+        ("--out", dir.join("audit.jsonl.7")),
+        ("--proof", dir.join("audit.jsonl.12")),
+        ("--out", dir.join(".audit.jsonl.lock")),
     ] {
-        let (ok, out) = audit(&["export", "--allow-broken", flag, target.to_str().unwrap()], &log);
+        let (ok, out) = audit(&["export", "--allow-broken", "--force", flag, target.to_str().unwrap()], &log);
         assert!(!ok && out.contains("is the audit log"), "{flag} {}: {out}", target.display());
     }
     #[cfg(unix)]
@@ -297,6 +301,12 @@ fn export_never_writes_over_the_log_it_exports() {
     assert!(!ok && out.contains("same file"), "{out}");
     assert_eq!(std::fs::read(&log).unwrap(), before, "the log is untouched");
     assert_eq!(std::fs::read(dir.join("audit.jsonl.1")).unwrap(), rotated_before);
+    assert!(!dir.join("audit.jsonl.7").exists() && !dir.join("audit.jsonl.12").exists());
+    // a name that only looks alike is fine
+    for free in ["audit.jsonl.7.csv", "audit.jsonl.x", "audit.jsonl.lock"] {
+        let (ok, out) = audit(&["export", "--allow-broken", "--out", dir.join(free).to_str().unwrap()], &log);
+        assert!(ok, "{free}: {out}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

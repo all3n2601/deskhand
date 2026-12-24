@@ -199,28 +199,54 @@ pub fn windows_toast_script() -> &'static str {
      [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)"
 }
 
+/// How long a notification backend (`osascript`, `notify-send`, `powershell.exe`) may run before it is stopped: a hung
+/// one must not hold up the loop that notifies about every later request.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+pub const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run a notification backend with `timeout`: stdin and stdout closed, the first 2 KiB of stderr kept for the error. A
+/// backend still running at the deadline is killed and reaped, and that is a failure like any other (three in a row
+/// detach the notifier).
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+pub fn run_bounded(cmd: &mut std::process::Command, what: &str, timeout: Duration) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("failed to run {what}: {e}"))?;
+    let mut err_pipe = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let (mut kept, mut buf) = (Vec::new(), [0u8; 512]);
+        while let Some(p) = err_pipe.as_mut() {
+            match p.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => { let room = 2048usize.saturating_sub(kept.len()); kept.extend_from_slice(&buf[..n.min(room)]); }
+            }
+        }
+        kept
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{what} did not finish within {} s and was stopped", timeout.as_secs_f32()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(format!("{what}: {e}")); }
+        }
+    };
+    let stderr = reader.join().unwrap_or_default();
+    if status.success() { Ok(()) } else { Err(format!("{what} failed: {}", String::from_utf8_lossy(&stderr).trim())) }
+}
+
 #[cfg(target_os = "macos")]
 pub struct MacOsascriptNotifier;
 
 #[cfg(target_os = "macos")]
 impl Notifier for MacOsascriptNotifier {
     fn send(&self, n: &Notification) -> Result<(), String> {
-        use std::process::{Command, Stdio};
-        let out = Command::new("/usr/bin/osascript")
-            .args(osascript_args(n))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("failed to run osascript: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "osascript notification failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
+        run_bounded(std::process::Command::new("/usr/bin/osascript").args(osascript_args(n)), "osascript", NOTIFY_TIMEOUT)
     }
 }
 
@@ -230,22 +256,7 @@ pub struct LinuxNotifySendNotifier;
 #[cfg(target_os = "linux")]
 impl Notifier for LinuxNotifySendNotifier {
     fn send(&self, n: &Notification) -> Result<(), String> {
-        use std::process::{Command, Stdio};
-        let out = Command::new("notify-send")
-            .args(notify_send_args(n))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("failed to run notify-send (is libnotify-bin installed?): {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "notify-send failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
+        run_bounded(std::process::Command::new("notify-send").args(notify_send_args(n)), "notify-send (is libnotify-bin installed?)", NOTIFY_TIMEOUT)
     }
 }
 
@@ -255,29 +266,14 @@ pub struct WindowsToastNotifier;
 #[cfg(windows)]
 impl Notifier for WindowsToastNotifier {
     fn send(&self, n: &Notification) -> Result<(), String> {
-        use std::process::{Command, Stdio};
         let body = if n.subtitle.is_empty() {
             n.body.clone()
         } else {
             format!("{} — {}", n.subtitle, n.body)
         };
-        let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", windows_toast_script()])
-            .env("DESKHAND_NOTIFY_TITLE", &n.title)
-            .env("DESKHAND_NOTIFY_BODY", body)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("failed to run powershell.exe for toast notification: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "Windows toast notification failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", windows_toast_script()]).env("DESKHAND_NOTIFY_TITLE", &n.title).env("DESKHAND_NOTIFY_BODY", body);
+        run_bounded(&mut cmd, "powershell.exe (toast notification)", NOTIFY_TIMEOUT)
     }
 }
 
@@ -543,15 +539,42 @@ mod tests {
             (r#"type 5 characters ("abc def ghi"#, r#"type 5 characters ("…""#),
             // a bare address with dots is not a number
             ("open a page on 10.0.0.7 in Safari", "open a page on … in Safari"),
+            // a page's host, quoted by the hub, a one-word intranet name included
+            (r#"take over browser tab 3 in Chrome: "Payroll" on "intranet""#, r#"take over browser tab 3 in Chrome: "…" on "…""#),
+            (r#"choose the file "C:\\x" in the open dialog of Chrome (the dialog belongs to a page on "bank")"#,
+             r#"choose the file "…" in the open dialog of Chrome (the dialog belongs to a page on "…")"#),
             // a pointer place keeps its numbers
             ("1 left click on the point (120, 45) in Maps", "1 left click on the point (120, 45) in Maps"),
         ];
         for (raw, want) in cases {
             assert_eq!(redact_summary(raw), want, "{raw}");
         }
+        // a path of every kind as the hub writes it, Windows ones included: nothing of it reaches the notification
+        for path in [r"C:\Users\Ann\My Taxes", r"D:\x", r"\\fileserver\finance\Payroll Q3", r"C:\Users\Ann\Bank Statements", "~/Private Notes/Diary"] {
+            let summary = format!("open {} with the default app, in the background", deskhand_core::resource::describe_for_person(path));
+            let n = format_notification(&view(4, "Explorer", &summary), 0);
+            assert!(n.body.starts_with(r#"open the file "…" with the default app, in the background"#), "{path}: {}", n.body);
+            for word in ["Users", "Ann", "Taxes", "fileserver", "finance", "Payroll", "Bank", "Statements", "Private", "Diary", "x "] {
+                assert!(!n.body.contains(word), "{path}: {word} leaked: {}", n.body);
+            }
+        }
         let n = format_notification(&view(3, "Finder", "open the file /Users/x/secret.txt with the default app"), 0);
         assert!(!n.body.contains("secret") && !n.body.contains("/Users"), "{}", n.body);
         assert!(n.body.ends_with("deskhand approvals approve ap-3-abcdef"), "{}", n.body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_notification_backend_is_stopped_at_the_timeout() {
+        // mutation check: wait without a deadline (`child.wait()`) and this test hangs for the full 30 s sleep
+        let t0 = std::time::Instant::now();
+        let e = run_bounded(std::process::Command::new("sleep").arg("30"), "sleep", Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("did not finish") && e.contains("stopped"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(5), "stopped at the timeout, not when it ended: {:?}", t0.elapsed());
+        // a quick success and a failure that says why
+        run_bounded(&mut std::process::Command::new("true"), "true", Duration::from_secs(5)).unwrap();
+        let e = run_bounded(std::process::Command::new("sh").args(["-c", "echo nope >&2; exit 3"]), "sh", Duration::from_secs(5)).unwrap_err();
+        assert!(e.contains("sh failed: nope"), "{e}");
     }
 
     #[test]
