@@ -413,7 +413,7 @@ async function ask(b, msg) {
   r = await ask(b, { cmd: "click", tab: t, el: "1.2", expect_url: "https://d.test/" });
   check("a click while a dialog is already open is refused conflict and never sent to the page", r.err === "conflict" && !r.ok, JSON.stringify(r));
   await ask(b, { cmd: "dialog", tab: t, dialog: (await ask(b, { cmd: "page_state", tab: t })).ok.dialog.id, accept: true });
-  // the same for every command that sends input: a key, typed text, a value, an append. The input arrived; the dialog came after it. A command
+  // the same for every command that sends input: a key, typed text, a value, an append. A dialog opened while the input was on its way. A command
   // that only reads still answers conflict when a dialog opens under it (checked above for a snapshot).
   for (const [cmd, extra] of [["key", { key: { key: "a", code: "KeyA" } }], ["type", { text: "hi" }], ["set", { el: "1.2", value: "x" }], ["append", { el: "1.2", text: "x" }]]) {
     b.pageAnswer = () => new Promise(() => {});
@@ -566,7 +566,15 @@ async function ask(b, msg) {
   b.attachDelay = 0;
   const t = (await ask(b, { cmd: "open_tab", url: "https://r.test/" })).ok.tab;
   b.eventTab = t;
+  // a command overtaken by the debugger going away (not by a dialog) is a plain conflict: nothing is claimed about a dialog
+  const keepAnswer = b.pageAnswer;
+  b.pageAnswer = () => new Promise(() => {});
+  const overtaken = ask(b, { cmd: "click", tab: t, el: "1.2", expect_url: "https://r.test/" });
+  await sleep(20);
   b.detachListeners.forEach((f) => f({ tabId: t }, "canceled_by_user"));
+  const got = await overtaken;
+  check("a click overtaken by the debugger going away is a plain conflict, not an ok that claims a dialog", got.err === "conflict" && !got.ok, JSON.stringify(got));
+  b.pageAnswer = keepAnswer;
   b.attached.delete(t);
   check("after the person cancels the debugging bar the tab is not attached again behind their back", (await ask(b, { cmd: "page_errors", tab: t })).err === "unavailable" && (await ask(b, { cmd: "page_state", tab: t })).ok.attached === false && !b.attached.has(t));
   b.storageListeners.forEach((f) => f({ debugger: { newValue: true } }, "local"));

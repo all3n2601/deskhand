@@ -65,11 +65,11 @@ impl BrowserPlatform {
 }
 
 /// What the page agent answers when a JavaScript dialog (alert, confirm, prompt) opened while a command that sends input was on its
-/// way (a click, a key, text, a value, an append): the input arrived, the dialog holds the page until it is answered, and nothing
-/// could be read back. Not a refusal, and not a verified change: the answer says where to look.
+/// way (a click, a key, text, a value, an append): most likely the input's own handler opened it, so it took effect, but a dialog already
+/// due from the page looks the same; the dialog holds the page until it is answered, and nothing could be read back. Not a refusal, and not a verified change: the answer says where to look.
 fn dialog_opened(r: &Value) -> bool { r.get("dialog").and_then(Value::as_bool) == Some(true) }
 
-const DIALOG_NEXT: &str = "the page opened a dialog: read it (browser_dialog) and answer it (browser_handle_dialog) before anything else, the page does not answer until then";
+const DIALOG_NEXT: &str = "the page opened a dialog while this was being sent (usually its own handler, so it likely took effect, but that is not known): read it (browser_dialog) and answer it (browser_handle_dialog) before anything else, the page does not answer until then";
 
 /// What a click answers: that it was sent, or that its handler opened a JavaScript dialog.
 fn click_outcome(id: &str, r: &Value) -> Outcome {
