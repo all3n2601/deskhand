@@ -68,16 +68,31 @@ impl<B: A11y + 'static> WindowSystem for XWin<'_, B> {
         }).collect())
     }
 
-    fn write(&self, id: &str, op: &WindowOp) -> Result<(), ErrorCode> {
+    fn write(&self, id: &str, op: &WindowOp) -> Result<(), ErrorCode> { self.write_to(id, None, op) }
+
+    fn write_checked(&self, id: &str, title: &str, op: &WindowOp) -> Result<(), ErrorCode> { self.write_to(id, Some(title), op) }
+
+    fn pause(&self, ms: u64) { self.p.a11y.sleep(Duration::from_millis(ms)); }
+}
+
+/// The X window to write to: the one listed under `id` now, which must still carry `title` when one is given (`apply` read the windows
+/// and checked the title, then this reads them again: an `xN` id is a place in the window manager's list, so a window that closed in
+/// between moves the others up, and the write would land on a neighbour). `Conflict` when the window at `id` carries another title.
+fn pick(listed: Vec<(String, XWindow)>, id: &str, title: Option<&str>) -> Result<u32, ErrorCode> {
+    let (_, x) = listed.into_iter().find(|(listed, _)| listed == id).ok_or(ErrorCode::NotFound)?;
+    if title.is_some_and(|t| t != x.title) { return Err(ErrorCode::Conflict); }
+    Ok(x.id)
+}
+
+impl<B: A11y + 'static> XWin<'_, B> {
+    fn write_to(&self, id: &str, title: Option<&str>, op: &WindowOp) -> Result<(), ErrorCode> {
         // only a window the app's list names: a window write can never be a write to anything else
-        let window = self.listed()?.into_iter().find(|(listed, _)| listed == id).ok_or(ErrorCode::NotFound)?.1.id;
+        let window = pick(self.listed()?, id, title)?;
         // checked here, after the wait for the person and the window checks and right before the write, and not trusted from
         // before the wait: the front can change while deskhand waits
         if matches!(op, WindowOp::Raise) && self.p.front_app().as_deref() != Some(self.app) { return Err(ErrorCode::ForegroundRequired); }
         self.p.a11y.x_window_write(window, op)
     }
-
-    fn pause(&self, ms: u64) { self.p.a11y.sleep(Duration::from_millis(ms)); }
 }
 
 impl<B: A11y + 'static> AtspiPlatform<B> {
@@ -298,6 +313,32 @@ mod tests {
         p.a11y.x.add_window(0x13, 7, "Draft", Bounds::new(0, 0, 100, 100));
         let w = listed(&p, "Gedit");
         assert!(w.iter().filter(|w| w.title == "Draft").all(|w| w.id.starts_with('x')), "{w:?}");
+    }
+
+    /// Audit (C): `apply` lists the windows and checks the title, then `write` lists them again to find the X window. An `xN` id is a place
+    /// in the window manager's list, so a window that closes in between moves the others up and the write would land on a neighbour.
+    /// The second listing is checked against the title too. Mutation check: make `pick` ignore `title` and both asserts fail.
+    #[test]
+    fn a_window_that_closed_between_the_check_and_the_write_never_turns_the_write_onto_a_neighbour() {
+        let x = |t: &str, id: u32| (format!("x{id}"), XWindow { id, title: t.into(), bounds: None, minimized: false, fullscreen: false, active: false, on_top: false });
+        assert_eq!(pick(vec![x("A", 0), x("B", 1)], "x1", Some("B")), Ok(1));
+        assert_eq!(pick(vec![x("A", 0), x("C", 1)], "x1", Some("B")), Err(ErrorCode::Conflict), "another title at the place: refused");
+        assert_eq!(pick(vec![x("A", 0)], "x1", Some("B")), Err(ErrorCode::NotFound));
+        assert_eq!(pick(vec![x("C", 1)], "x1", None), Ok(1), "no title to check (a bare write)");
+        // through the X window list: three windows with no accessible frame (listed x0, x1, x2); the person closes x0 after the check
+        let mut items = vec![app("Gedit", 7, 1), frame("Other", GEDIT)];
+        let mut m = Mock::new(items, vec![0]);
+        m.session = Session::X11;
+        for (id, t) in [(0x30, "One"), (0x31, "Two"), (0x32, "Three")] { m.x.add_window(id, 7, t, Bounds::new(0, 0, 100, 100)); }
+        let p = AtspiPlatform::new(m);
+        let sys = XWin { p: &p, app: "Gedit", pid: 7 };
+        let before = sys.windows().unwrap();
+        assert_eq!(before.iter().map(|w| (w.id.as_str(), w.title.as_str())).collect::<Vec<_>>(), [("x0", "One"), ("x1", "Two"), ("x2", "Three")]);
+        p.a11y.x.wins.lock().unwrap().retain(|w| w.id != 0x30);
+        assert_eq!(sys.write_checked("x1", "Two", &WindowOp::Close), Err(ErrorCode::Conflict), "x1 is now Three");
+        assert_eq!(writes(&p), 0, "nothing reached the window manager");
+        assert_eq!(sys.write_checked("x0", "Two", &WindowOp::Close), Ok(()), "Two is at x0 now");
+        assert_eq!(*p.a11y.x.window_writes.lock().unwrap().iter().map(|(w, _)| w).collect::<Vec<_>>(), [&0x31]);
     }
 
     #[test]
