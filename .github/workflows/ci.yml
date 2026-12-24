@@ -482,6 +482,87 @@ jobs:
       - name: Release script tests (scripts/test)
         run: node --test scripts/test/*.test.mjs
 
+  # Package validation (R8.2, R8.3; docs/packaging-validation.md). Nothing is published, submitted or pushed, and no
+  # step has a secret: each job runs scripts/validate-packages.mjs on a checkout, with the unsigned fixture checksums
+  # (scripts/test/fixtures/dry-run-checksums) standing in for a release. The formula and manifests it generates say
+  # in their first line that they are not for publishing.
+  #
+  # The launcher: `npm pack`, install the tarball into a throwaway prefix without downloading a binary, run the
+  # installed `deskhand` against stand-in binaries (exit codes 127, 0, 7, 126; stdin and stdout pass through).
+  package-npm:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, node-version: "18" }
+          - { os: ubuntu-24.04, node-version: "22" }
+          - { os: macos-latest, node-version: "22" }
+          - { os: windows-latest, node-version: "22" }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm --version
+      - name: Pack the launcher, install the tarball, run it
+        run: node scripts/validate-packages.mjs --only npm
+
+  # The Homebrew formula in a throwaway local tap (`brew tap-new --no-git`, never a repository, never pushed):
+  # `brew style` and `brew audit --strict --formula`, offline. The audit's online checks (the URL answers, the
+  # checksum matches, the repository is notable) need a real release and are left to the owner.
+  package-brew:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - run: brew --version
+      - name: Generate the formula and run brew style and brew audit --strict on it
+        run: node scripts/validate-packages.mjs --only brew
+
+  # The winget manifests: generated, then checked against the pinned Microsoft 1.6.0 schemas, then `winget validate`
+  # if this runner has winget (GitHub's Windows Server images are not guaranteed to; the probe step says which).
+  package-winget:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Which tools does this runner have?
+        id: probe
+        shell: pwsh
+        run: |
+          $winget = Get-Command winget -ErrorAction SilentlyContinue
+          if ($winget) { winget --version; "winget=true" >> $env:GITHUB_OUTPUT }
+          else { Write-Output "::warning::winget is not on this runner: only the schema check runs, not winget validate"; "winget=false" >> $env:GITHUB_OUTPUT }
+          $ruby = Get-Command ruby -ErrorAction SilentlyContinue
+          if ($ruby) { ruby --version; "ruby=true" >> $env:GITHUB_OUTPUT }
+          else { Write-Output "::warning::ruby is not on this runner"; "ruby=false" >> $env:GITHUB_OUTPUT }
+      - name: Generate the manifests and check them against the pinned schemas
+        if: steps.probe.outputs.ruby == 'true'
+        run: node scripts/validate-packages.mjs --only gen,schema
+      - name: winget validate --manifest
+        if: steps.probe.outputs.winget == 'true'
+        run: node scripts/validate-packages.mjs --only winget
+      - name: Fail if nothing could be checked
+        if: steps.probe.outputs.ruby != 'true'
+        shell: pwsh
+        run: |
+          Write-Output "::error::this runner has no ruby, so the manifests could not even be read; nothing was checked"
+          exit 1
+
   # Both extensions built with extension/build.sh and zipped (manifest.json at the root, the layout the
   # browser stores take), after checking that every version in the tree is the workspace version and that the
   # store-submission facts hold (description length, icons, required manifest keys, listing text, assets).

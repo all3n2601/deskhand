@@ -1,1 +1,2 @@
 crates/mcp/tests/snapshots/*.json text eol=lf
+packaging/winget/schemas/* -text
