@@ -22,7 +22,8 @@ pub fn render(v: &LeaseView) -> String {
         None => format!("{} (the whole app)", one_line(&v.app)),
     };
     let who = if v.holder == deskhand_core::PERSON { "the person (a take-back)".to_string() } else { format!("session {} ({})", one_line(&v.holder), one_line(&v.name)) };
-    format!("{what}\n    held by {who}; lapses in {} s\n", v.expires_in_ms.div_ceil(1000))
+    let widened = if v.widened { "\n    widened: another window came to have the title of the window you took back, so you hold every window with that title" } else { "" };
+    format!("{what}\n    held by {who}; lapses in {} s{widened}\n", v.expires_in_ms.div_ceil(1000))
 }
 
 pub fn run(cli: &Cli, op: &LeasesOp, socket: &std::path::Path, out: &mut dyn Write) -> Result<(), String> {
@@ -60,12 +61,15 @@ mod tests {
 
     #[test]
     fn a_lease_reads_as_what_is_held_by_whom_and_for_how_long() {
-        let v = LeaseView { app: "TextEdit".into(), scope: "window".into(), window: Some(LeasedWindow { id: "0.2".into(), title: "Report".into() }), holder: "f4-1".into(), name: "agent\u{1b}[31m".into(), expires_in_ms: 12_001 };
+        let v = LeaseView { app: "TextEdit".into(), scope: "window".into(), window: Some(LeasedWindow { id: "0.2".into(), title: "Report".into() }), holder: "f4-1".into(), name: "agent\u{1b}[31m".into(), expires_in_ms: 12_001, widened: false };
         let t = render(&v);
         assert!(t.starts_with("TextEdit window [0.2] \"Report\"\n"), "{t}");
         assert!(t.contains("session f4-1") && t.contains("lapses in 13 s"), "{t}");
         assert!(!t.contains('\u{1b}'), "a session's name cannot drive the terminal: {t:?}");
-        let p = LeaseView { app: "TextEdit".into(), scope: "app".into(), window: None, holder: "person".into(), name: String::new(), expires_in_ms: 1_000 };
+        let p = LeaseView { app: "TextEdit".into(), scope: "app".into(), window: None, holder: "person".into(), name: String::new(), expires_in_ms: 1_000, widened: false };
         assert!(render(&p).contains("the whole app") && render(&p).contains("the person"), "{}", render(&p));
+        assert!(!render(&v).contains("widened"));
+        let w = LeaseView { holder: "person".into(), name: String::new(), widened: true, ..v };
+        assert!(render(&w).contains("widened") && render(&w).contains("every window with that title"), "{}", render(&w));
     }
 }

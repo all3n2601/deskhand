@@ -501,3 +501,91 @@ fn listing_the_leases_reads_nothing_from_the_platform_so_a_hung_app_cannot_stall
     assert_eq!(h.leases_list(Some(APP)).len(), 2);
     assert_eq!(h.leases_list(None).len(), 2);
 }
+
+// ---- audit fixes: a lease is judged as a read; the person's hold is never dropped on an ambiguous title ----
+
+fn world_denying(policy: Policy) -> (Hub<FakePlatform>, MemoryLog) {
+    let log = MemoryLog::new();
+    let h = Hub::new(Engine::new(FakePlatform::with_tree(APP, tree()).with_windows(windows()), policy), Box::new(ManualClock::new(1_000_000)), Box::new(log.clone()));
+    (h, log)
+}
+
+/// Audit (A): with the daemon's policy denying the app, `list_windows` and `read_tree` were refused, but a window lease answered the
+/// title of the app's window (and `not_found` against `ok` said whether it ran). Mutation check: take `check_lease_read` out of
+/// `lease_window_inner` (or `engine.check` out of `lease_inner`) and this fails.
+#[test]
+fn a_lease_on_an_app_the_daemons_policy_denies_is_refused_like_a_read_and_says_nothing_of_its_windows() {
+    let (mut h, log) = world_denying(Policy::deny(vec![APP.into()]));
+    let a = open(&mut h, "agent-a");
+    assert_eq!(h.capability(&a, &Capability::Windows { app: APP.into() }).unwrap_err(), ErrorCode::PolicyBlocked, "the read tools refuse it");
+    assert_eq!(h.tree(&a, APP).unwrap_err(), ErrorCode::PolicyBlocked);
+    let _ = h.take_detail();
+    for id in ["0", "1", "9"] {
+        assert_eq!(lease_w(&mut h, &a, id).unwrap_err(), ErrorCode::PolicyBlocked, "window {id}: the same answer whatever the id");
+        let d = detail(&mut h);
+        assert!(!d.contains("Notes") && !d.contains("Report"), "no title in the refusal: {d}");
+    }
+    assert_eq!(h.lease(&a, APP, None).unwrap_err(), ErrorCode::PolicyBlocked, "the whole app too");
+    assert!(h.leases_list(Some(APP)).is_empty(), "nothing was granted");
+    let e = events(&log);
+    assert!(e.iter().filter(|(_, ev, _, _)| ev == "lease.acquire").all(|(_, _, _, r)| r == "policy_blocked"), "{e:?}");
+    assert!(!e.iter().any(|(_, _, d, _)| d.as_deref().is_some_and(|d| d.contains("Notes") || d.contains("Report"))), "no title in the log: {e:?}");
+}
+
+#[test]
+fn a_window_lease_needs_the_read_capability_and_the_whole_app_lease_the_apps_rules() {
+    let rules = CapRules { global: CapSet::default(), apps: vec![(APP.to_string(), CapSet::default().with(Cap::Read, Decision::Deny))] };
+    let (mut h, _) = world_denying(Policy::deny(vec![]).with_capabilities(rules));
+    let a = open(&mut h, "agent-a");
+    assert_eq!(h.capability(&a, &Capability::Windows { app: APP.into() }).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(lease_w(&mut h, &a, "0").unwrap_err(), ErrorCode::PolicyBlocked, "a window lease reads the windows");
+    assert!(detail(&mut h).contains("read capability"));
+    // the session's own policy, as before
+    let (mut h, _) = world_denying(Policy::deny(vec![]));
+    let b = h.open_session("agent-b", Policy::deny(vec![APP.into()])).unwrap();
+    assert_eq!(lease_w(&mut h, &b, "0").unwrap_err(), ErrorCode::PolicyBlocked);
+    assert_eq!(h.lease(&b, APP, None).unwrap_err(), ErrorCode::PolicyBlocked);
+}
+
+/// Audit (A): `lease.list` from a session shows only the apps that session may read; the person's bare connection sees every lease.
+/// Mutation check: return `all` unfiltered from `leases_list_for` and this fails.
+#[test]
+fn a_session_lists_only_the_leases_of_apps_it_may_read_and_the_person_sees_them_all() {
+    let (mut h, _, _) = world();
+    let a = open(&mut h, "agent-a");
+    lease_w(&mut h, &a, "0").unwrap();
+    let b = h.open_session("agent-b", Policy::deny(vec![APP.into()])).unwrap();
+    assert!(h.leases_list_for(Some(&b), None).is_empty(), "b may not read the app: it is not told who holds which of its windows");
+    assert!(h.leases_list_for(Some(&b), Some(APP)).is_empty());
+    assert_eq!(h.leases_list_for(Some(&a), None).len(), 1);
+    assert_eq!(h.leases_list_for(None, None).len(), 1, "the person's view is never filtered");
+}
+
+/// Audit (B): the person took back a window titled `Untitled`; another window got that title (a new document, a Save As) and the
+/// window at the hold's id changed. The hold used to be dropped as gone, and an agent could then take the whole app. Now it is widened
+/// to every window with the title, written down as `lease.window_widened`, and shown as widened. Mutation check: map the person's
+/// `Conflict` to `Gone` in `reconcile` and this fails.
+#[test]
+fn the_persons_hold_on_a_window_whose_title_comes_to_be_shared_is_widened_and_an_agent_cannot_take_the_app() {
+    let (mut h, _, log) = world_with(vec![FakeWindow::new("Untitled").at(0, 25, 500, 400), FakeWindow::new("Report").at(600, 25, 500, 400)]);
+    let a = open(&mut h, "agent-a");
+    h.take_back(APP, Some("0"), Some(600_000)).unwrap();
+    // the held window closes, the report is saved as "Untitled", and a new "Untitled" opens: two windows now carry the held title
+    h.platform().edit_windows(|ws| { ws.remove(0); ws[0].info.title = "Untitled".into(); ws.push(FakeWindow::new("Untitled").at(0, 25, 500, 400)); });
+    assert_eq!(h.lease(&a, APP, None).unwrap_err(), ErrorCode::Locked, "the person still holds part of the app");
+    assert!(detail(&mut h).contains(TAKEN_BACK), "the refusal names the person as the holder");
+    let l = h.leases_list(Some(APP));
+    assert_eq!(l.len(), 2, "{l:?}");
+    assert!(l.iter().all(|v| v.holder == PERSON && v.widened && v.window.as_ref().is_some_and(|w| w.title == "Untitled")), "{l:?}");
+    for id in ["0", "1"] { assert_eq!(lease_w(&mut h, &a, id).unwrap_err(), ErrorCode::Locked, "window {id}"); }
+    assert_eq!(h.act(&a, APP, &append("0.1")).unwrap_err(), ErrorCode::NoLease);
+    let e = events(&log);
+    let widened: Vec<_> = e.iter().filter(|(s, ev, _, _)| s == PERSON && ev == "lease.window_widened").collect();
+    assert_eq!(widened.len(), 1, "written down once: {e:?}");
+    assert!(widened[0].2.as_deref().is_some_and(|d| d.contains("window 0") && !d.contains("Untitled")), "{widened:?}");
+    assert!(!e.iter().any(|(s, ev, _, _)| s == PERSON && ev == "lease.window_gone"), "the hold was not dropped: {e:?}");
+    // the person gives it back: all of it goes
+    h.give_back(APP, None).unwrap();
+    assert!(h.leases_list(Some(APP)).is_empty());
+    h.lease(&a, APP, None).unwrap();
+}
