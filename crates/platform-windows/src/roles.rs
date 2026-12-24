@@ -27,6 +27,12 @@ pub fn click_pattern(invoke: bool, toggle: bool, select: bool) -> Option<&'stati
     }
 }
 
+/// One row of something long: a list item, a tree item, a data item (a row of a data grid or table). A row that
+/// UI Automation says is off screen has been scrolled out of view.
+pub fn is_row(control_type: u32) -> bool {
+    matches!(control_type, LIST_ITEM | TREE_ITEM | DATA_ITEM)
+}
+
 pub fn ax_role(control_type: u32, multiline: bool) -> &'static str {
     match control_type {
         BUTTON | SPLIT_BUTTON => "AXButton",

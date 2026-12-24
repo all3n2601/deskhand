@@ -1,7 +1,7 @@
 //! Walking and acting on a UI Automation tree, written against the `Uia` trait so it can be
 //! tested with an in-memory tree and run for real against `IUIAutomation` (`bus.rs`).
 use crate::input::{exe_alias, KeyEvent};
-use crate::roles::ax_role;
+use crate::roles::{ax_role, is_row};
 use deskhand_core::{
     child_id, clip_for_children, off_screen, parse_path, snippet, Action, Bounds, Check, ElementId, ErrorCode, Event, EventKind,
     EventSink, Foreground, Node, Outcome, Platform, Subscription,
@@ -291,9 +291,13 @@ impl<B: Uia> UiaPlatform<B> {
         // Off-screen elements are out of the agent's view. A toolkit that reports nothing
         // (`None`) is kept: we cannot tell, same as the Linux backend.
         if !visible(offscreen) {
+            // WinForms' ListView, WPF's ListBox and DataGrid and WinUI's ListView mark a row scrolled out of view off screen,
+            // instead of leaving it on screen at a position outside the viewport. In the compact view such a row is counted
+            // like one at that position; anything else that is off screen (a closed menu, a hidden pane, a scroll bar that is
+            // not shown) is out of the agent's view and not counted, except the header of a long list, which is kept (R2.11).
             let ct = match control {
                 Some(ct) => ct,
-                None if keep_header => match src {
+                None if keep_header || clip.is_some() => match src {
                     NodeSource::Live(el) => {
                         self.calls.inc();
                         let c = self.uia.control_type(el);
@@ -308,7 +312,7 @@ impl<B: Uia> UiaPlatform<B> {
                 forced = true;
                 child_clip_override = true;
             } else {
-                return Read::NotShowing { row: is_row(ct) };
+                return Read::NotShowing { row: clip.is_some() && is_row(ct) };
             }
         }
         let bounds = match src {
@@ -357,7 +361,7 @@ impl<B: Uia> UiaPlatform<B> {
         }
         *budget = budget.saturating_sub(1);
         let role = ax_role(control, multiline);
-        let child_clip = if child_clip_override { None } else { clip.map(|c| clip_for_children(depth, role, bounds, c)) };
+        let child_clip = if child_clip_override { None } else { clip.map(|c| clip_children(depth, role, bounds, c)) };
         let mut node = Node::new(id.clone(), role);
         // R2.2: only a window can be modal, so no other element costs the question
         node.modal = role == "AXWindow" && match src {
@@ -421,7 +425,9 @@ impl<B: Uia> UiaPlatform<B> {
                             match self.build_node(NodeSource::Cached(child), child_id(&id, i), depth + 1, budget, child_clip, false) {
                                 Read::Node { node: n, .. } => node.children.push(n),
                                 Read::ScrolledOut => node.collapsed += 1,
-                                Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(c.control_type)) => node.collapsed += 1,
+                                Read::NotShowing { row: true } if holds_rows(role) => node.collapsed += 1,
+                                // a long list with no row in view: the live read keeps its header, then drops and counts it
+                                Read::NotShowing { .. } if is_long_rows && is_header(child.control_type) => node.collapsed += 1,
                                 Read::NotShowing { .. } => {}
                             }
                         }
@@ -456,7 +462,7 @@ impl<B: Uia> UiaPlatform<B> {
                                 node.children.push(n);
                             }
                             Read::ScrolledOut => node.collapsed += 1,
-                            Read::NotShowing { row } if clip.is_some() && (row || is_rows_container(control)) => node.collapsed += 1,
+                            Read::NotShowing { row: true } if holds_rows(role) => node.collapsed += 1,
                             Read::NotShowing { .. } => {} // left out silently, as before
                         }
                     }
@@ -536,7 +542,9 @@ enum NodeSource<'a> {
 /// What reading one element came to.
 enum Read {
     Node { node: Node, forced: bool },
-    /// Off-screen by UI Automation's own flag: out of the agent's view, not counted (except rows in a compact view).
+    /// Off-screen by UI Automation's own flag: out of the agent's view, not counted, unless it is a row (a list item, a tree
+    /// item or a data item) of a list, tree or table and the view is the compact one: a row a toolkit marks off screen was
+    /// scrolled out, and is counted. (A closed combo box's list items are rows too, but their parent is not a list.)
     NotShowing { row: bool },
     /// On screen, but outside the window or scrolled out of its scroll area, in the compact view: counted.
     ScrolledOut,
@@ -544,10 +552,6 @@ enum Read {
 
 fn is_rows_container(control: u32) -> bool {
     matches!(control, crate::roles::LIST | crate::roles::TREE | crate::roles::TABLE | crate::roles::DATA_GRID)
-}
-
-fn is_row(control: u32) -> bool {
-    matches!(control, crate::roles::LIST_ITEM | crate::roles::TREE_ITEM | crate::roles::DATA_ITEM)
 }
 
 fn is_header(control: u32) -> bool {
@@ -590,6 +594,25 @@ fn cached_visible_row_indexes(kids: &[CachedTree], clip: Option<Bounds>) -> Opti
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn cache_reads_below(offscreen: Option<bool>, control: u32) -> bool {
     visible(offscreen) || is_header(control)
+}
+
+/// Whether a node of this role holds rows that are counted when a toolkit marks them off screen: a list, tree or table.
+fn holds_rows(role: &str) -> bool {
+    matches!(role, "AXList" | "AXTable")
+}
+
+/// The visible area for the children of an element: what the shared rule says (the window, narrowed by scroll panes), and also
+/// a table or data grid's own rectangle. On Windows that rectangle is the viewport the control shows (WinForms' DataGridView),
+/// not the height of all its rows: a data grid does not flag its rows below the viewport as off screen, they sit at positions
+/// below the grid and, with only the window to clip them, 10 rows under a 150 px grid were read as rows in view (R2.10, seen on
+/// the `windows-uia-toolkits` job). Only tables: a list's children may legitimately lie outside its rectangle (a web page's
+/// submenu or flyout under a `ul`), and the lists that were seen (ListView, ListBox, WinUI's ListView) flag their own rows.
+fn clip_children(depth: usize, role: &str, bounds: Option<Bounds>, clip: Option<Bounds>) -> Option<Bounds> {
+    let area = clip_for_children(depth, role, bounds, clip);
+    match bounds.filter(Bounds::has_area) {
+        Some(b) if role == "AXTable" => Some(area.map_or(b, |c| c.intersection(&b))),
+        _ => area,
+    }
 }
 
 fn visible(offscreen: Option<bool>) -> bool {
@@ -2049,6 +2072,108 @@ mod tests {
         assert_eq!(t.find("AXStaticText", Some("Footer")).unwrap().id, "0.1");
     }
 
+    /// "Rows" -> window "Win" -> [list "Items" -> [Row 0, Row 1 in view; Row 2 (list item) and Row 3 (data item) off screen; a
+    /// horizontal scroll bar that is not shown], table "Grid" -> [data item "Cell 0" in view, "Cell 1" off screen], a closed menu, a hidden button].
+    /// What WinForms' ListView and DataGridView, WPF's ListBox and DataGrid and WinUI's ListView send for rows scrolled out of
+    /// view (R2.10, seen on the `windows-uia-toolkits` job): off screen by the flag, at a position the toolkit still reports.
+    fn rows_mock() -> Mock {
+        use crate::roles::{DATA_GRID, DATA_ITEM, LIST, LIST_ITEM, MENU_ITEM, SCROLL_BAR};
+        let off = |it: Item| Item { offscreen: Some(true), ..it };
+        let items = vec![
+            at(item("Win", WINDOW, &[1, 7, 10, 11, 12, 13]), 0, 0, 800, 600),
+            at(item("Items", LIST, &[2, 3, 4, 5, 6]), 0, 100, 400, 40),
+            at(item("Row 0", LIST_ITEM, &[]), 0, 100, 400, 20),
+            at(item("Row 1", LIST_ITEM, &[]), 0, 120, 400, 20),
+            off(at(item("Row 2", LIST_ITEM, &[]), 0, 140, 400, 20)),
+            off(at(item("Row 3", DATA_ITEM, &[]), 0, 160, 400, 20)),
+            off(item("Horizontal", SCROLL_BAR, &[])),
+            at(item("Grid", DATA_GRID, &[8, 9]), 0, 300, 400, 40),
+            at(item("Cell 0", DATA_ITEM, &[]), 0, 300, 400, 20),
+            off(at(item("Cell 1", DATA_ITEM, &[]), 0, 320, 400, 20)),
+            off(item("File", MENU_ITEM, &[])),
+            off(item("Ghost", BUTTON, &[])),
+            at(item("Footer", TEXT, &[]), 10, 560, 100, 20),
+            at(item("Combo", crate::roles::COMBO_BOX, &[14]), 0, 400, 100, 20), // closed: its one list item is off screen
+            off(at(item("Choice", LIST_ITEM, &[]), 0, 420, 100, 20)),
+        ];
+        Mock::new(items, vec![("Rows".into(), vec![0])])
+    }
+
+    #[test]
+    fn rows_a_toolkit_marks_off_screen_are_counted_in_the_compact_view_not_dropped_without_a_word() {
+        for fail_cache in [false, true] {
+            let mut m = rows_mock();
+            m.fail_cache = fail_cache; // the cached read and the live fallback say the same
+            let p = UiaPlatform::new(m);
+            let compact = p.tree_view("Rows", false).unwrap();
+            let shown: Vec<_> = titles(&compact).into_iter().filter(|t| t.starts_with("Row ") || t.starts_with("Cell ")).collect();
+            assert_eq!(shown, ["Row 0", "Row 1", "Cell 0"], "cache failed: {fail_cache}: {}", compact.render());
+            assert_eq!(compact.find("AXList", Some("Items")).unwrap().collapsed, 2, "the two rows that are off screen, and not the scroll bar: {}", compact.render());
+            assert_eq!(compact.find("AXTable", Some("Grid")).unwrap().collapsed, 1, "a data item too: {}", compact.render());
+            assert_eq!(compact.find("AXWindow", Some("Win")).unwrap().collapsed, 0, "a closed menu item and a hidden button stay out without a count");
+            assert_eq!(compact.find("AXPopUpButton", Some("Combo")).unwrap().collapsed, 0, "a closed combo box's list item is not a scrolled-out row: {}", compact.render());
+            assert!(compact.render().contains("AXList \"Items\" (+2 hidden)"), "{}", compact.render());
+            // the full view is the "everything on screen" view: off screen is out of it, with no count, as before
+            let full = p.tree("Rows").unwrap();
+            assert!(!full.render().contains("hidden"), "{}", full.render());
+            assert!(!titles(&full).iter().any(|t| t == "Row 2"));
+            // ids are still the real positions
+            assert_eq!(compact.find("AXGroup", Some("Row 1")).unwrap().id, "0.0.1");
+        }
+    }
+
+    /// A data grid whose rows below its viewport are not flagged off screen: they are on screen as far as the toolkit says, at positions
+    /// under the grid but inside the window (WinForms' DataGridView, seen on the `windows-uia-toolkits` job: rows 6 to 15 of a grid that
+    /// shows 5 were read as rows in view, 10 empty `Row n` groups, and only the rest, below the window, were counted).
+    #[test]
+    fn rows_under_a_grids_viewport_but_inside_the_window_are_counted_not_read() {
+        use crate::roles::{DATA_GRID, DATA_ITEM};
+        let row = |name: &str, y: i32| at(item(name, DATA_ITEM, &[]), 0, y, 400, 20);
+        let items = vec![
+            at(item("Win", WINDOW, &[1, 7]), 0, 0, 800, 600),
+            at(item("Grid", DATA_GRID, &[2, 3, 4, 5, 6]), 0, 300, 400, 40),
+            row("Row 0", 300),
+            row("Row 1", 320),
+            row("Row 2", 340), // under the grid's 40 px viewport, inside the window
+            row("Row 3", 360),
+            row("Row 4", 5000), // below the window
+            at(item("Footer", TEXT, &[]), 10, 560, 100, 20),
+        ];
+        let p = UiaPlatform::new(Mock::new(items, vec![("Grid".into(), vec![0])]));
+        let compact = p.tree_view("Grid", false).unwrap();
+        let rows: Vec<_> = titles(&compact).into_iter().filter(|t| t.starts_with("Row ")).collect();
+        assert_eq!(rows, ["Row 0", "Row 1"], "{}", compact.render());
+        assert_eq!(compact.find("AXTable", Some("Grid")).unwrap().collapsed, 3, "{}", compact.render());
+        assert!(compact.find("AXStaticText", Some("Footer")).is_some(), "what is outside the grid but in the window is still read");
+        // the full view has them all, as before
+        let full = p.tree("Grid").unwrap();
+        assert_eq!(titles(&full).iter().filter(|t| t.starts_with("Row ")).count(), 5);
+    }
+
+    /// A list is not clipped to its own rectangle: on the web (Chromium over UI Automation) a submenu or flyout of a `ul` item is
+    /// on screen and can lie outside the list's rectangle. Only a table's rectangle is its viewport.
+    #[test]
+    fn a_visible_child_outside_a_lists_rectangle_is_still_read() {
+        use crate::roles::{LIST, LIST_ITEM};
+        let items = vec![
+            at(item("Win", WINDOW, &[1]), 0, 0, 800, 600),
+            at(item("Nav", LIST, &[2, 3]), 0, 0, 400, 40),
+            at(item("Home", LIST_ITEM, &[]), 0, 0, 100, 20),
+            at(item("Flyout", LIST_ITEM, &[]), 0, 200, 100, 20), // a submenu opened below the 40 px list, in the window
+        ];
+        let p = UiaPlatform::new(Mock::new(items, vec![("Web".into(), vec![0])]));
+        let compact = p.tree_view("Web", false).unwrap();
+        assert!(titles(&compact).iter().any(|t| t == "Flyout"), "{}", compact.render());
+        assert_eq!(compact.find("AXList", Some("Nav")).unwrap().collapsed, 0);
+    }
+
+    #[test]
+    fn rows_that_are_off_screen_cost_the_cached_read_no_extra_calls() {
+        let p = UiaPlatform::new(rows_mock());
+        let _ = p.tree_view("Rows", false).unwrap();
+        assert!(p.uia.calls() <= 5, "one bulk read, {} calls", p.uia.calls());
+    }
+
     #[test]
     fn a_window_is_never_pruned_and_a_tall_list_does_not_widen_its_scroll_area() {
         let t = geo().tree_view("Geo", false).unwrap();
@@ -2487,7 +2612,9 @@ mod tests {
         // Short list (<= 20 rows) does not attach VISIBLE_ROWS_NOTE even if scrolled out
         let short_p = UiaPlatform::new(long_list_mock(15, 0, 15, false));
         let short_list = short_p.tree_view("BigList", false).unwrap();
-        assert_eq!(short_list.find("AXList", Some("Items")).unwrap().collapsed, 6, "5 rows + header outside the 200px pane");
+        // the 5 rows below the 200px pane are counted; the header, flagged off screen and not kept in a short list, is not a
+        // row, so it is left out silently (the rule from #176)
+        assert_eq!(short_list.find("AXList", Some("Items")).unwrap().collapsed, 5, "5 rows outside the 200px pane");
         assert!(short_list.find("AXList", Some("Items")).unwrap().note.is_none());
 
         // When no non-header row is visible, a lone header is not kept (matches macOS visible_children)

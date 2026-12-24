@@ -244,7 +244,8 @@ fn b5_bridge_serve_enforces_connection_cap_and_releases_slots() {
         held.push(s);
     }
     // An extra connection must be closed unanswered immediately (no thread spawned). The accept loop takes
-    // connections in order, so every held one has its slot before this one is looked at.
+    // connections in order, so every held one has its slot before this one is looked at. The deadline is generous:
+    // the accept loop polls every 20 ms and a loaded CI runner can stall it.
     let mut extra = Stream::connect(&sock).unwrap();
     let (etx, erx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -252,11 +253,23 @@ fn b5_bridge_serve_enforces_connection_cap_and_releases_slots() {
         let _ = etx.send(extra.read(&mut buf));
     });
     let n = erx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(5))
         .expect("excess connection stayed open instead of closing immediately");
     assert!(matches!(n, Ok(0) | Err(_)), "expected excess connection to close, got {n:?}");
 
-    // The refusal was counted (it is also said on stderr).
+    // The refusal is counted (it is also said on stderr). The accept loop closes the socket first and counts it
+    // after, so the peer can see EOF before the counter moves: wait for the count rather than asserting at once.
+    let count_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while counter.over_cap_refusals() == 0 || counter.refused_peers().1.is_none() {
+        assert!(
+            std::time::Instant::now() < count_deadline,
+            "the over-cap refusal was not counted 5 s after the excess connection closed (over_cap_refusals {}, refused_peers {:?})",
+            counter.over_cap_refusals(),
+            counter.refused_peers()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // exactly one: the held connections are all inside the cap and none has been refused yet
     assert_eq!(counter.over_cap_refusals(), 1);
     assert!(counter.refused_peers().1.is_some_and(|(_, why)| why.starts_with("over_capacity")));
 
