@@ -1,4 +1,5 @@
 mod approvals;
+mod auditcmd;
 mod leasecmd;
 mod policycmd;
 mod args;
@@ -6,6 +7,7 @@ mod args;
 mod auth;
 mod evalcmd;
 mod exec;
+mod notify;
 mod prompt;
 mod recipecmd;
 mod recordcmd;
@@ -20,7 +22,7 @@ use args::{Cli, Command};
 use deskhand_core::{FakePlatform, Hub, Platform, SystemClock};
 use deskhand_browser::install::{self as binstall, Browser};
 use deskhand_browser::{bridge_path, token_path, BrowserBridge, BrowserPlatform, Composite};
-use deskhand_mcp::{serve_stdio, serve_stdio_with, Local};
+use deskhand_mcp::{serve_stdio_eliciting, serve_stdio_eliciting_with, ElicitMode, Local, RemoteDecider};
 use deskhand_plugins::{discover, Grants, Permission, PluginHost};
 use deskhand_rpc::{serve_with, Extension, Listener};
 #[cfg(target_os = "macos")]
@@ -107,6 +109,15 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     // ---- r4.2 approvals, prompt mode: the daemon asks the person itself, and denies the app that shows the dialog to every session
     let patched;
     let mut dialog: Option<Arc<dyn prompt::Dialog>> = None;
+    let notifier: Option<Arc<dyn notify::Notifier>> = if cli.approver_notify {
+        let n = if cli.fake { test_notifier()? } else { notify::native_notifier()? };
+        if !cli.policy_has_ask() {
+            eprintln!("note: --approver notify, but nothing asks for approval (no --ask, --ask-sites, --ask-actions, --risky ask, --foreground ask or policy file `ask`): no notifications will be sent");
+        }
+        Some(n)
+    } else {
+        None
+    };
     let cli = if cli.approver_prompt {
         dialog = Some(if cli.fake { test_dialog()? } else { native_dialog(cli.approver_auth)? });
         if !cli.policy_has_ask() {
@@ -141,7 +152,7 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
     let log = FileLog::open_with(&log_path, AuditOptions { max_bytes: cli.audit_max_bytes.unwrap_or(defaults.max_bytes), keep: cli.audit_keep.unwrap_or(defaults.keep) })?;
     let listener = bind(&path).map_err(|e| format!("cannot start daemon: {e}"))?;
     eprintln!("deskhand daemon listening on {} (audit log: {})", path.display(), log_path.display());
-    if cli.policy_has_ask() && !cli.approver_prompt {
+    if cli.policy_has_ask() && !cli.approver_prompt && !cli.approver_notify {
         // a closed stderr (a supervisor that stopped reading) must not take the daemon down with a failed print
         let _ = std::io::Write::write_all(&mut std::io::stderr(), b"approvals: ask rules are on. Anything they hold waits for a person: run `deskhand approvals --watch --daemon` (or an approval app); with nobody connected it is refused (approval_denied)\n");
     }
@@ -174,12 +185,12 @@ fn run_daemon<P: Platform + Send + 'static>(platform: P, cli: &Cli) -> Result<()
         std::thread::spawn(move || { let _ = b.serve(blistener, s); });
         let composite = Composite { inner: platform, browser: BrowserPlatform::new(bridge) };
         let hub = whole_lock_if_asked(Hub::new(exec::engine_for(composite, cli), Box::new(SystemClock), Box::new(log)));
-        let done = finish(hub, listener, stop, cli, dialog, otel, Some(refused_rx));
+        let done = finish(hub, listener, stop, cli, dialog, notifier, otel, Some(refused_rx));
         drop(token); // the secret goes when the daemon stops
         return done;
     }
     let hub = whole_lock_if_asked(Hub::new(exec::engine_for(platform, cli), Box::new(SystemClock), Box::new(log)));
-    finish(hub, listener, stop, cli, dialog, otel, None)
+    finish(hub, listener, stop, cli, dialog, notifier, otel, None)
 }
 
 /// `DESKHAND_HUB_LOCK=whole` puts every platform call back under the whole hub lock (see `docs/hub-lock.md`): the way out if a backend
@@ -212,11 +223,27 @@ fn test_dialog() -> Result<Arc<dyn prompt::Dialog>, String> {
     })
 }
 
+/// A `--fake` daemon (tests only) takes its notifier behavior from `DESKHAND_TEST_NOTIFY=ok|fail`
+/// and optionally logs emitted notifications as JSONL to `DESKHAND_TEST_NOTIFY_OUT`.
+fn test_notifier() -> Result<Arc<dyn notify::Notifier>, String> {
+    let out_path = std::env::var_os("DESKHAND_TEST_NOTIFY_OUT").map(PathBuf::from);
+    match std::env::var("DESKHAND_TEST_NOTIFY").as_deref() {
+        Ok("ok") => Ok(Arc::new(notify::ScriptedNotifier { fail: false, out_path })),
+        Ok("fail") => Ok(Arc::new(notify::ScriptedNotifier { fail: true, out_path })),
+        _ => Err("with --fake, --approver notify needs DESKHAND_TEST_NOTIFY=ok or fail".into()),
+    }
+}
+
 /// Start plugins (if asked) and serve until killed.
-fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli, dialog: Option<Arc<dyn prompt::Dialog>>, otel: Option<deskhand_observability::otlp::OtelEndpoint>, bridge_refusals: Option<std::sync::mpsc::Receiver<deskhand_browser::PeerRefusal>>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, stop: Arc<AtomicBool>, cli: &Cli, dialog: Option<Arc<dyn prompt::Dialog>>, notifier: Option<Arc<dyn notify::Notifier>>, otel: Option<deskhand_observability::otlp::OtelEndpoint>, bridge_refusals: Option<std::sync::mpsc::Receiver<deskhand_browser::PeerRefusal>>) -> Result<(), String> {
     // ---- r4.2 approvals, prompt mode: the prompt is the one approver whose decision counts, attached before the first connection
     let prompt_who = match &dialog {
         Some(_) => Some(hub.attach_prompt_approver().map_err(|c| format!("cannot start the approval prompt: {c} (is the audit log writable?)"))?),
+        None => None,
+    };
+    let notify_who = match &notifier {
+        Some(_) => Some(hub.attach_approver("notify").map_err(|c| format!("cannot start the approval notifier: {c} (is the audit log writable?)"))?),
         None => None,
     };
     // ---- r7.2 replay: a live recording, when asked for. A copy of each session for `deskhand replay`; it gates nothing.
@@ -250,6 +277,11 @@ fn finish<P: Platform + Send + 'static>(mut hub: Hub<P>, listener: Listener, sto
         let (h, s) = (Arc::clone(&hub), Arc::clone(&stop));
         std::thread::spawn(move || prompt::run_loop(h, who, d, s));
         eprintln!("approvals: a dialog on screen decides every ask; a decision sent over the socket is refused");
+    }
+    if let (Some(who), Some(n)) = (notify_who, notifier) {
+        let (h, s) = (Arc::clone(&hub), Arc::clone(&stop));
+        std::thread::spawn(move || notify::run_loop(h, who, n, s));
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"approvals: posting OS notifications for each ask (a notification alone cannot approve; approve via `deskhand approvals approve <id>`)\n");
     }
     // ---- end r4.2 approvals ----
     let mut ext: Option<Arc<dyn Extension>> = None;
@@ -485,20 +517,42 @@ fn main() -> ExitCode {
             }
         }
         // ---- end r4.5 secrets ----
-        // ---- r4.2 approvals: an in-process server has nobody who can approve, so an ask is a refusal there
-        if !cli.remote() && (cli.policy_has_ask()) {
-            eprintln!("note: ask rules are on, but an in-process `deskhand mcp` has nobody who can approve: every asked action is refused (approval_denied). Run `deskhand daemon` with the same rules and `deskhand approvals --watch`, and attach with `deskhand mcp --daemon`");
+        // ---- r4.2 approvals: an in-process server has nobody who can approve, unless the person turned on elicitation
+        if !cli.remote() && cli.policy_has_ask() && !cli.elicit_approvals {
+            eprintln!("note: ask rules are on, but an in-process `deskhand mcp` has nobody who can approve: every asked action is refused (approval_denied). Run `deskhand daemon` with the same rules and `deskhand approvals --watch`, and attach with `deskhand mcp --daemon` (or, the weaker approver, let the MCP client answer: --elicit-approvals --audit <path>, see docs/trust.md)");
+        }
+        if cli.elicit_approvals {
+            eprintln!("note: --elicit-approvals: a request an `ask` rule holds is put to this MCP client, if it supports form elicitation. Its host answers, so this protects nothing if the host is the agent (docs/trust.md)");
         }
         // ---- end r4.2 approvals ----
         // stdout belongs to the protocol: every diagnostic goes to stderr
-        let stdin = std::io::stdin().lock();
         let stdout = std::io::stdout().lock();
         let r = if cli.remote() {
-            match Client::connect_named(&socket_path(&cli), "mcp") {
-                Ok(mut c) => serve_stdio(&mut c, stdin, stdout).map_err(|e| e.to_string()),
-                Err(code) => Err(deskhand_rpc::unreachable_message(code, &socket_path(&cli))),
+            let sock = socket_path(&cli);
+            match Client::connect_named(&sock, "mcp") {
+                Ok(mut c) => {
+                    let mode = if cli.elicit_approvals {
+                        match c.session_id() {
+                            Some(sid) => ElicitMode::Remote(Box::new(RemoteDecider::new(sock, sid.to_string()))),
+                            None => { eprintln!("error: the daemon did not name this session, so --elicit-approvals cannot be scoped to it"); return ExitCode::from(1); }
+                        }
+                    } else {
+                        ElicitMode::Off
+                    };
+                    serve_stdio_eliciting(&mut c, std::io::stdin(), stdout, mode).map_err(|e| e.to_string())
+                }
+                Err(code) => Err(deskhand_rpc::unreachable_message(code, &sock)),
             }
         } else {
+            // in-process elicitation decides on the record or not at all: `parse` refuses it without --audit
+            let mode = match (cli.elicit_approvals, cli.audit.as_deref()) {
+                (true, Some(p)) => match FileLog::open(std::path::Path::new(p)) {
+                    Ok(log) => ElicitMode::Local(Box::new(log)),
+                    Err(e) => { eprintln!("error: {e}"); return ExitCode::from(1); }
+                },
+                (true, None) => { eprintln!("error: --elicit-approvals in an in-process `deskhand mcp` needs --audit <path>"); return ExitCode::from(1); }
+                (false, _) => ElicitMode::Off,
+            };
             // R4.1: an in-process server reads its policy file again before each request (it has no audit log: stderr says it)
             let mut reloader = match cli.policy_file.as_deref().filter(|_| !cli.no_policy_reload).map(|p| policy_reloader(&cli, p)).transpose() {
                 Ok(r) => r,
@@ -515,10 +569,10 @@ fn main() -> ExitCode {
             }
             if cli.fake {
                 let mut local = Local(exec::engine_for(FakePlatform::new("TextEdit"), &cli));
-                serve_stdio_with(&mut local, stdin, stdout, before(&mut reloader)).map_err(|e| e.to_string())
+                serve_stdio_eliciting_with(&mut local, std::io::stdin(), stdout, mode, before(&mut reloader)).map_err(|e| e.to_string())
             } else {
                 let mut local = Local(exec::engine_for(desktop(), &cli));
-                serve_stdio_with(&mut local, stdin, stdout, before(&mut reloader)).map_err(|e| e.to_string())
+                serve_stdio_eliciting_with(&mut local, std::io::stdin(), stdout, mode, before(&mut reloader)).map_err(|e| e.to_string())
             }
         };
         return match r {
@@ -546,6 +600,17 @@ fn main() -> ExitCode {
 
     if cli.command == Command::Audit {
         return match run_audit(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
+        };
+    }
+
+    if cli.command == Command::AuditExport {
+        let path = match audit_path(&cli) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("error: {e}"); return ExitCode::from(1); }
+        };
+        return match auditcmd::run_export(&cli, &path, &mut std::io::stdout().lock(), &mut std::io::stderr().lock()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("error: {e}"); ExitCode::from(1) }
         };

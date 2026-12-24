@@ -3,7 +3,7 @@ use crate::backend::Backend;
 use crate::tools;
 use deskhand_rpc::{discard_line, read_bounded_line, LineError};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 /// Largest accepted incoming MCP JSON-RPC line, in bytes (8 MiB). Larger than the daemon's 1 MiB RPC
 /// limit on purpose: a tool argument that is fine on its own (1,000,000 bytes of clipboard text) is bigger
@@ -158,6 +158,87 @@ pub fn serve_stdio_with<B: Backend>(b: &mut B, mut input: impl BufRead, mut outp
         }
     }
 }
+
+/// `serve_stdio`, with MCP form elicitation for `ask` approvals when `mode` turns it on (it is off unless the
+/// person asked for it: `deskhand mcp --elicit-approvals`). With `ElicitMode::Off` this is exactly `serve_stdio`.
+/// Otherwise, once the client advertises form-mode `elicitation` in `initialize`, a parked action is put to the
+/// client (`elicitation/create`) and the answer is bound to that exact approval id.
+///
+/// Lines are read on a thread of their own through the same bounded reader as `serve_stdio` (each at most `MAX_LINE`
+/// bytes; a longer one is answered `-32600`, dropped up to its newline, and serving goes on; one that never ends stops
+/// it), so waiting for an answer can end: at the approval's own expiry, when the client cancels the `tools/call` that
+/// is waiting, or when the input ends.
+pub fn serve_stdio_eliciting<B: Backend>(
+    b: &mut B,
+    input: impl Read + Send + 'static,
+    output: impl Write,
+    mode: crate::elicitation::ElicitMode,
+) -> std::io::Result<()> {
+    serve_stdio_eliciting_with(b, input, output, mode, |_| {})
+}
+
+/// `serve_stdio_eliciting`, with `before` called ahead of every request as in `serve_stdio_with` (an in-process
+/// server reloads its policy file there, R4.1): it runs for a line that is a request, after the same bounded reader,
+/// never for a response the client sends to an elicitation, and never in the middle of a request that is waiting for
+/// one (the reload takes effect at the next request).
+pub fn serve_stdio_eliciting_with<B: Backend>(
+    b: &mut B,
+    input: impl Read + Send + 'static,
+    output: impl Write,
+    mode: crate::elicitation::ElicitMode,
+    mut before: impl FnMut(&mut B),
+) -> std::io::Result<()> {
+    use crate::elicitation::{ElicitMode, Eliciting, Incoming};
+    let (decider, audit) = match mode {
+        ElicitMode::Off => return serve_stdio_with(b, std::io::BufReader::new(input), output, before),
+        ElicitMode::Local(audit) => (None, Some(audit)),
+        ElicitMode::Remote(decider) => (Some(decider), None),
+    };
+    let rx = crate::elicitation::spawn_reader(input, MAX_LINE, MAX_DISCARD);
+    let mut session = Eliciting::new(b, rx, output, decider, audit);
+    loop {
+        let line = match session.next_incoming() {
+            Incoming::Line(l) => l,
+            Incoming::Eof => return Ok(()),
+            Incoming::Error(e) => return Err(std::io::Error::other(e)),
+            // as `serve_stdio`: answered, the rest of the line dropped (by the reader), and serving goes on
+            Incoming::Oversize => {
+                session.send(&err(Value::Null, -32600, "request too large", None))?;
+                continue;
+            }
+            Incoming::BadUtf8 => {
+                session.send(&err(Value::Null, -32700, "parse error: not UTF-8", None))?;
+                continue;
+            }
+        };
+        if line.trim().is_empty() { continue; }
+        let parsed = serde_json::from_str::<Value>(&line).ok();
+        let method = parsed.as_ref().and_then(|v| v.get("method")).and_then(Value::as_str);
+        let req_id = parsed.as_ref().and_then(|v| v.get("id")).filter(|i| !i.is_null()).cloned();
+        // a response with nobody waiting for it (an elicitation answered after it was withdrawn): not a request, no reply
+        if method.is_none() && parsed.as_ref().is_some_and(|v| v.get("result").is_some() || v.get("error").is_some()) {
+            continue;
+        }
+        let init_params = (method == Some("initialize") && req_id.is_some())
+            .then(|| parsed.as_ref().and_then(|v| v.get("params")).cloned().unwrap_or(Value::Null));
+        before(session.backend());
+        // the request an elicitation would be part of: its cancellation ends the wait (and gets no reply)
+        session.begin_request(if method == Some("tools/call") { req_id } else { None });
+        let reply = handle_value(&mut session, &line);
+        let cancelled = session.end_request();
+        if let Some(reply) = reply {
+            if let (Some(params), Some(ver)) = (
+                init_params.as_ref(),
+                reply.get("result").and_then(|r| r.get("protocolVersion")).and_then(Value::as_str),
+            ) {
+                session.maybe_enable(params, ver);
+            }
+            // MCP: the receiver of a cancellation should not answer the cancelled request
+            if !cancelled { session.send(&reply)?; }
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

@@ -83,6 +83,10 @@ pub struct Hub<P: Platform> {
     /// r4.2 approvals: the connections that may decide a request (name to the client's own label), and the counter
     /// that names them. Never a session: an agent's session cannot be one of these.
     approvers: HashMap<String, String>,
+    /// r4.2 approvals: an approver that decides for one session only (MCP elicitation: the agent's own host answers for that
+    /// agent's session and nobody else's). It counts as someone to ask for that session alone, and may only list and decide
+    /// that session's requests. An approver not in this map is a person's (any session).
+    approver_scope: HashMap<String, String>,
     next_approver: u64,
     /// r4.2 approvals, prompt mode: the one approver whose decision counts (the daemon's own on-screen prompt). While it is
     /// set, a decision from any other connection is refused, so an agent that can reach the socket cannot approve itself.
@@ -372,6 +376,14 @@ impl ActLane {
 /// How many processes a session is protected by at most (see `Hub::note_session_peer`).
 const MAX_HOST_PIDS: usize = 8;
 
+/// r4.2 approvals: a person's free-text reason for an audit record, as ` reason="..."`: made one line and cut
+/// (`sanitize_untrusted`), then always quoted and escaped, so it is one value and cannot add a field (`result=approved`,
+/// `peer_pid=1`, `for session s-9`) to the record. `None` when there is no reason or nothing is left of it.
+pub fn reason_field(reason: Option<&str>) -> Option<String> {
+    let clean = crate::approvals::sanitize_untrusted(reason?, 200);
+    (!clean.is_empty()).then(|| format!(" reason={}", crate::quote(&clean)))
+}
+
 /// A session name for an audit record: as it is when it is a plain token, else quoted and escaped, so a name a client
 /// chose (`x peer_pid=1`, one with a line break) is one value and cannot add a field to the record.
 fn audit_name(name: &str) -> String {
@@ -413,7 +425,7 @@ impl<P: Platform> Hub<P> {
     pub fn new(engine: Engine<P>, clock: Box<dyn Clock>, audit: Box<dyn AuditSink>) -> Self {
         let boot_ms = clock.now_ms();
         let live = engine.platform.live_source();
-        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new(), lock_holds: Default::default(), watches: vec![] }
+        Self { engine, clock, audit, boot_ms, next: 1, sessions: HashMap::new(), leases: HashMap::new(), window_leases: Default::default(), browser_tabs: HashMap::new(), approvers: HashMap::new(), approver_scope: HashMap::new(), next_approver: 1, decider: None, recorder: None, open_batches: HashMap::new(), live, lanes: Lanes::new(), telemetry: crate::observability::Telemetry::new(), lock_holds: Default::default(), watches: vec![] }
     }
 
     fn entry(&self, session: &str, event: &str, app: Option<&str>, detail: Option<String>, result: &str) -> NewEntry {
@@ -948,7 +960,7 @@ impl<P: Platform> Hub<P> {
         let (policy, host, saturated) = (session.policy.clone(), session.host_pids.clone(), session.host_saturated);
         self.engine.set_actor_policy(Some(policy)); // names in a focus note follow this session's policy
         self.engine.set_actor_host(host); // zoom and quit_app
-        self.engine.set_approver_present(self.can_ask()); // r4.2 approvals: nobody to ask means `ask` refuses
+        self.engine.set_approver_present(self.can_ask(sid)); // r4.2 approvals: nobody to ask means `ask` refuses
         self.engine.set_actor_host_saturated(saturated);
         self.scope(sid); // wave2/browser
         match self.engine.act_begin(app, action) {
@@ -1063,7 +1075,7 @@ impl<P: Platform> Hub<P> {
             let policy = self.session(sid)?.policy.clone();
             self.engine.set_actor_policy(Some(policy));
             self.engine.set_actor_host(self.session(sid)?.host_pids.clone()); // zoom and quit_app
-            self.engine.set_approver_present(self.can_ask()); // r4.2 approvals: only to word the forecast
+            self.engine.set_approver_present(self.can_ask(sid)); // r4.2 approvals: only to word the forecast
             self.engine.set_actor_host_saturated(self.session(sid)?.host_saturated);
             let held = self.holds_any(sid, app);
             self.scope(sid); // wave2/browser
@@ -1312,7 +1324,7 @@ impl<P: Platform> Hub<P> {
             let intent = self.entry(sid, "capability.request", req.app(), Some(req.describe()), "pending");
             self.audit.append(intent)?;
         }
-        self.engine.set_approver_present(self.can_ask()); // r4.2 approvals
+        self.engine.set_approver_present(self.can_ask(sid)); // r4.2 approvals
         self.scope(sid); // wave2/browser
         let r = self.engine.capability_begin(req);
         self.log_approvals();
@@ -1392,12 +1404,25 @@ impl<P: Platform> Hub<P> {
     /// log cannot record it, nobody is an approver. `client` is the caller's own label (`cli`, `menubar`): shown
     /// in the log next to the name, never trusted for anything.
     pub fn attach_approver(&mut self, client: &str) -> Result<String, ErrorCode> {
+        self.attach_approver_for(client, None)
+    }
+
+    /// `attach_approver`, optionally for one session only (`for_session`: its id). A scoped approver makes that session's
+    /// `ask` park and nobody else's: another session with no approver of its own is still refused at once, instead of
+    /// waiting out the whole TTL for a decision this approver will never make. The session must exist. Scoping only ever
+    /// narrows what a connection may do: a bare connection can be an unscoped approver anyway.
+    pub fn attach_approver_for(&mut self, client: &str, for_session: Option<&str>) -> Result<String, ErrorCode> {
+        if let Some(sid) = for_session {
+            if !self.sessions.contains_key(sid) { return Err(ErrorCode::NoSession); }
+        }
         let who = format!("approver-{}", self.next_approver);
         let label: String = client.chars().filter(|c| !c.is_control()).take(40).collect();
-        let e = self.entry(&who, "approver.attach", None, Some(format!("client={label}")), "ok");
+        let scope = for_session.map(|s| format!(" for session {}", audit_name(s))).unwrap_or_default();
+        let e = self.entry(&who, "approver.attach", None, Some(format!("client={label}{scope}")), "ok");
         self.audit.append(e)?;
         self.next_approver += 1;
         self.approvers.insert(who.clone(), label);
+        if let Some(sid) = for_session { self.approver_scope.insert(who.clone(), sid.to_string()); }
         Ok(who)
     }
 
@@ -1458,6 +1483,7 @@ impl<P: Platform> Hub<P> {
 
     /// Idempotent. When the last approver goes, a new `ask` is refused again (what is parked stays until it lapses).
     pub fn detach_approver(&mut self, who: &str) {
+        self.approver_scope.remove(who);
         if self.approvers.remove(who).is_some() {
             self.log(who, "approver.detach", None, None, "ok");
         }
@@ -1467,8 +1493,12 @@ impl<P: Platform> Hub<P> {
 
     /// Whether anyone who can decide is connected. In prompt mode that is the prompt alone: a socket watcher cannot decide, so
     /// with the prompt gone nobody can be asked and `ask` is refused at once instead of waiting for a decision that cannot come.
-    fn can_ask(&self) -> bool {
-        match &self.decider { Some(d) => self.approvers.contains_key(d), None => !self.approvers.is_empty() }
+    /// An approver scoped to one session (`attach_approver_for`) counts for that session only.
+    fn can_ask(&self, sid: &str) -> bool {
+        match &self.decider {
+            Some(d) => self.approvers.contains_key(d),
+            None => self.approvers.keys().any(|who| self.approver_scope.get(who).is_none_or(|s| s == sid)),
+        }
     }
 
     /// Prompt mode (r4.2): register the daemon's own on-screen prompt as the only approver whose decisions count, and
@@ -1495,25 +1525,39 @@ impl<P: Platform> Hub<P> {
     /// The requests waiting for a person, or every record still kept with `all`, after `since`. Not audited: a watcher polls.
     pub fn approvals_list(&mut self, who: &str, since: Option<u64>, all: bool) -> Result<Vec<ApprovalView>, ErrorCode> {
         self.check_approver(who)?;
-        let v = self.engine.approvals_list(since, all);
+        let mut v = self.engine.approvals_list(since, all);
+        if let Some(sid) = self.approver_scope.get(who) { v.retain(|a| &a.session == sid); }
         self.log_approvals();
         Ok(v)
     }
 
     /// A person's decision. The audit line is written first and the decision only takes effect if it was: no record, no decision.
     pub fn approvals_decide(&mut self, who: &str, id: &str, approve: bool) -> Result<ApprovalView, ErrorCode> {
+        self.approvals_decide_with_reason(who, id, approve, None)
+    }
+
+    /// `approvals_decide`, optionally recording a sanitized human reason (e.g. from MCP elicitation) in the audit entry.
+    pub fn approvals_decide_with_reason(&mut self, who: &str, id: &str, approve: bool, reason: Option<&str>) -> Result<ApprovalView, ErrorCode> {
         self.check_approver(who)?;
         // prompt mode: only the on-screen prompt decides; any other connection is told so, on the record
         if self.decider.as_deref().is_some_and(|d| d != who) {
             self.log(who, "approval.decision", None, Some(format!("id={id} refused: this daemon takes decisions from its on-screen prompt only")), ErrorCode::PolicyBlocked.as_str());
             return Err(ErrorCode::PolicyBlocked);
         }
+        // a scoped approver (MCP elicitation) decides its own session's requests and nothing else, on the record
+        if let Some(scope) = self.approver_scope.get(who).cloned() {
+            if self.engine.approval_view(id).is_some_and(|v| v.session != scope) {
+                self.log(who, "approval.decision", None, Some(format!("id={} refused: this approver decides for session {} only", crate::quote(id), audit_name(&scope))), ErrorCode::PolicyBlocked.as_str());
+                return Err(ErrorCode::PolicyBlocked);
+            }
+        }
         let result = match self.engine.approval_view(id) {
             Some(v) if v.state == ApprovalState::Pending => {
                 let verdict = if approve { "approved" } else { "denied" };
                 let client = self.approvers.get(who).cloned().unwrap_or_default();
                 let app = (!v.app.is_empty()).then(|| v.app.clone());
-                let detail = format!("id={id} by {who} (client {client}) for session {}", v.session);
+                let mut detail = format!("id={id} by {who} (client {client}) for session {}", v.session);
+                if let Some(r) = reason_field(reason) { detail.push_str(&r); }
                 let e = self.entry(who, "approval.decision", app.as_deref(), Some(detail), verdict);
                 self.audit.append(e)?;
                 let r = self.engine.decide_approval(id, approve, who);

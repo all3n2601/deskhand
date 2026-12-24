@@ -3100,6 +3100,9 @@ impl<P: Platform> Engine<P> {
     pub fn with_tab_cache_ms(mut self, ms: u64) -> Self { self.tab_cache_ms = ms; self }
     pub fn set_approver_present(&mut self, present: bool) { self.approver_present = present; }
 
+    /// The engine's current wall-clock time in ms (matches `ApprovalNotice::expires_ms`).
+    pub fn wall_now_ms(&self) -> u64 { self.clock.now_ms() }
+
     /// The approval id the agent names for its next action (and only that one), if it names one.
     pub fn set_approval_id(&mut self, id: Option<String>) { self.presented_approval = id; }
 

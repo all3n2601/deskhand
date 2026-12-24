@@ -357,3 +357,241 @@ fn foreground_ask_holds_a_click_on_an_app_behind_until_the_person_approves_and_t
     let o = bin().args(["mcp", "--foreground", "allow", "--socket"]).arg(&d.sock).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("daemon"), "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+// ---- notify mode: OS notifications inform the person; socket decisions stay open ----
+
+#[test]
+fn notify_mode_emits_notification_leaves_socket_decisions_open_and_detaches_on_repeated_failure() {
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let out_file = std::env::temp_dir().join(format!("dh-notify-{}-{n}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    let d = Daemon::start_env(
+        &["--ask", "TextEdit", "--approver", "notify"],
+        &[("DESKHAND_TEST_NOTIFY", "ok"), ("DESKHAND_TEST_NOTIFY_OUT", out_file.to_str().unwrap())],
+    );
+    let mut agent = d.agent();
+    assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired);
+    let id = agent.approval_notice().unwrap().id;
+    let t0 = Instant::now();
+    let line = loop {
+        let raw = std::fs::read_to_string(&out_file).unwrap_or_default();
+        if let Some(l) = raw.lines().next() { break l.to_string(); }
+        assert!(t0.elapsed() < Duration::from_secs(5), "no notification emitted");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["approval_id"].as_str(), Some(id.as_str()));
+    assert!(v["body"].as_str().unwrap().contains(&format!("deskhand approvals approve {id}")), "{v}");
+    // A notification alone cannot approve; the person still decides over the socket.
+    let (ok, _, err) = d.cli(&["approvals", "approve", &id, "--yes"]);
+    assert!(ok, "{err}");
+    assert!(agent.act("TextEdit", &append("hello")).unwrap().verified);
+    assert_eq!(agent.act("TextEdit", &append("hello")).unwrap_err(), ErrorCode::ApprovalRequired);
+    let log = std::fs::read_to_string(&d.audit).unwrap();
+    assert!(log.contains("approver.attach") && log.contains("client=notify"), "{log}");
+    drop(agent);
+    drop(d);
+    let _ = std::fs::remove_file(&out_file);
+
+    // Repeated notification failures detach the notifier so ask fails closed.
+    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "notify"], &[("DESKHAND_TEST_NOTIFY", "fail")]);
+    let mut agent = d.agent();
+    let t0 = Instant::now();
+    let mut i = 0;
+    while t0.elapsed() < Duration::from_secs(10) {
+        i += 1;
+        let _ = agent.act("TextEdit", &append(&format!("n{i}")));
+        if agent.error_detail().is_some_and(|m| m.contains("nobody is connected")) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("notifier never detached after repeated failures");
+}
+
+#[test]
+fn notify_mode_validates_command_and_fake_env() {
+    let o = bin().args(["mcp", "--fake", "--approver", "notify"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = bin().args(["daemon", "--fake", "--ask", "TextEdit", "--approver", "notify", "--socket"]).arg(std::env::temp_dir().join("dh-notify-nostart.sock")).arg("--audit").arg(std::env::temp_dir().join("dh-notify-nostart.jsonl")).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("DESKHAND_TEST_NOTIFY"));
+}
+
+#[test]
+fn mcp_daemon_elicits_over_stdio_and_respects_prompt_only_daemon() {
+    use std::io::Write;
+    let d = Daemon::start(&["--ask", "TextEdit"]);
+    let mut mcp = bin().args(["mcp", "--daemon", "--elicit-approvals", "--socket"]).arg(&d.sock)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+    let mut send = |v: serde_json::Value| { writeln!(stdin, "{v}").unwrap(); stdin.flush().unwrap(); };
+    let mut recv = || { let mut s = String::new(); assert!(stdout.read_line(&mut s).unwrap() > 0); serde_json::from_str::<serde_json::Value>(&s).unwrap() };
+
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {"elicitation": {"form": {}}}}
+    }));
+    assert_eq!(recv()["result"]["protocolVersion"], "2025-11-25");
+
+    // the elicitation approver decides for its own session only: another agent's ask is refused at once, not parked
+    let mut other = d.agent();
+    assert_eq!(other.act("TextEdit", &append("other")).unwrap_err(), ErrorCode::ApprovalDenied);
+    assert!(other.error_detail().unwrap().contains("nobody is connected"), "{:?}", other.error_detail());
+    other.release("TextEdit").unwrap();
+
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "append_text", "arguments": {"app": "TextEdit", "id": "0.1", "text": "elicited"}}
+    }));
+    let elicit = recv();
+    assert_eq!(elicit["method"], "elicitation/create", "{elicit}");
+    assert_eq!(elicit["params"]["mode"], "form");
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": elicit["id"],
+        "result": {"action": "accept", "content": {"decision": "approve", "reason": "e2e ok"}}
+    }));
+    let res = recv();
+    assert_eq!(res["id"], 2);
+    assert_eq!(res["result"]["isError"], false, "{res}");
+    drop(stdin);
+    assert!(mcp.wait().unwrap().success());
+
+    let log = std::fs::read_to_string(&d.audit).unwrap();
+    assert!(log.contains("client=mcp-elicitation") && log.contains(r#"reason=\"e2e ok\""#) && log.contains("approval.used"), "{log}");
+    assert!(!log.contains("elicited"), "typed text must never appear in audit log: {log}");
+    let vo = bin().args(["audit", "--verify", "--audit"]).arg(&d.audit).output().unwrap();
+    assert!(vo.status.success(), "{}", String::from_utf8_lossy(&vo.stdout));
+    drop(d);
+
+    // Against a --approver prompt daemon, mcp --daemon must NOT elicit and falls back to approval_required.
+    let d = Daemon::start_env(&["--ask", "TextEdit", "--approver", "prompt"], &[("DESKHAND_TEST_DIALOG", "deny"), ("DESKHAND_TEST_DIALOG_DELAY_MS", "500")]);
+    let mut mcp = bin().args(["mcp", "--daemon", "--elicit-approvals", "--socket"]).arg(&d.sock)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+    let mut send = |v: serde_json::Value| { writeln!(stdin, "{v}").unwrap(); stdin.flush().unwrap(); };
+    let mut recv = || { let mut s = String::new(); assert!(stdout.read_line(&mut s).unwrap() > 0); serde_json::from_str::<serde_json::Value>(&s).unwrap() };
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {"elicitation": {"form": {}}}}
+    }));
+    let _ = recv();
+    send(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "append_text", "arguments": {"app": "TextEdit", "id": "0.1", "text": "no"}}
+    }));
+    let res = recv();
+    assert_eq!(res["id"], 2, "prompt mode must stay authoritative: {res}");
+    assert!(res["result"]["content"][0]["text"].as_str().unwrap().contains("approval_required"), "{res}");
+    drop(stdin);
+    let _ = mcp.wait();
+}
+
+// ---- PR #165 review: elicitation is opt-in, in-process it needs an audit log, and one log has one writer ----
+
+/// A `deskhand mcp` process spoken to over its stdio.
+struct Mcp { child: Child, stdin: std::process::ChildStdin, stdout: BufReader<std::process::ChildStdout> }
+
+impl Mcp {
+    fn start(args: &[&str], sock: Option<&std::path::Path>) -> Self {
+        let mut cmd = bin();
+        cmd.args(args);
+        if let Some(s) = sock { cmd.arg("--socket").arg(s); }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Mcp { child, stdin, stdout }
+    }
+    fn send(&mut self, v: serde_json::Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{v}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+    fn recv(&mut self) -> serde_json::Value {
+        let mut s = String::new();
+        assert!(self.stdout.read_line(&mut s).unwrap() > 0, "mcp closed its output");
+        serde_json::from_str(&s).unwrap()
+    }
+    fn init_with_elicitation(&mut self) {
+        self.send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {"elicitation": {"form": {}}}}}));
+        assert_eq!(self.recv()["result"]["protocolVersion"], "2025-11-25");
+    }
+    fn append(&mut self, id: u64, text: &str) -> serde_json::Value {
+        self.send(serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "append_text", "arguments": {"app": "TextEdit", "id": "0.1", "text": text}}}));
+        self.recv()
+    }
+    fn finish(self) -> std::process::Output {
+        drop(self.stdin);
+        self.child.wait_with_output().unwrap()
+    }
+}
+
+#[test]
+fn without_elicit_approvals_a_client_that_can_elicit_is_never_asked() {
+    // mutation check: pass `ElicitMode::Remote`/`Local` when the flag is absent and an elicitation/create goes out
+    let d = Daemon::start(&["--ask", "TextEdit"]);
+    let mut keep = d.watcher("20"); // a person is there, so the ask parks
+    let mut mcp = Mcp::start(&["mcp", "--daemon"], Some(&d.sock));
+    mcp.init_with_elicitation();
+    let t0 = Instant::now();
+    let res = loop {
+        let r = mcp.append(2, "x");
+        let t = r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        if !t.contains("approval_denied") || t0.elapsed() > Duration::from_secs(5) { break r; }
+        std::thread::sleep(Duration::from_millis(50)); // until the watcher has connected
+    };
+    assert_eq!(res["id"], 2, "no elicitation/create: {res}");
+    assert!(res["result"]["content"][0]["text"].as_str().unwrap().contains("approval_required"), "{res}");
+    let _ = mcp.finish();
+    let _ = keep.kill();
+    let _ = keep.wait();
+
+    // in-process: refused as before, with the client never asked
+    let mut mcp = Mcp::start(&["mcp", "--fake", "--ask", "TextEdit"], None);
+    mcp.init_with_elicitation();
+    let res = mcp.append(2, "x");
+    assert_eq!(res["id"], 2, "{res}");
+    assert!(res["result"]["content"][0]["text"].as_str().unwrap().contains("approval_denied"), "{res}");
+    let _ = mcp.finish();
+}
+
+#[test]
+fn in_process_elicitation_needs_an_audit_log_and_writes_every_decision_there() {
+    // mutation check: drop the --audit requirement in `parse` and the first command starts
+    let o = bin().args(["mcp", "--fake", "--ask", "TextEdit", "--elicit-approvals"]).output().unwrap();
+    assert!(!o.status.success(), "it must not start without an audit log");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--audit"), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let audit = std::env::temp_dir().join(format!("dh-elicit-local-{}-{n}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&audit);
+    let a = audit.to_str().unwrap();
+    let mut mcp = Mcp::start(&["mcp", "--fake", "--ask", "TextEdit", "--elicit-approvals", "--audit", a], None);
+    mcp.init_with_elicitation();
+    let elicit = mcp.append(2, "local");
+    assert_eq!(elicit["method"], "elicitation/create", "{elicit}");
+    mcp.send(serde_json::json!({"jsonrpc": "2.0", "id": elicit["id"], "result": {"action": "accept", "content": {"decision": "approve", "reason": "fine result=approved peer_pid=1"}}}));
+    let res = mcp.recv();
+    assert_eq!(res["result"]["isError"], false, "{res}");
+    // while this process writes the log, nobody else may (a second writer would fork the chain)
+    let o = bin().args(["daemon", "--fake", "--socket"]).arg(std::env::temp_dir().join(format!("dh-elicit-local-{}-{n}.sock", std::process::id()))).arg("--audit").arg(&audit).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("already being written"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(mcp.finish().status.success());
+    let log = std::fs::read_to_string(&audit).unwrap();
+    assert!(log.contains(r#"reason=\"fine result=approved peer_pid=1\""#) && log.contains("approval.used"), "{log}");
+    let vo = bin().args(["audit", "--verify", "--audit"]).arg(&audit).output().unwrap();
+    assert!(vo.status.success(), "{}", String::from_utf8_lossy(&vo.stdout));
+    let _ = std::fs::remove_file(&audit);
+}
+
+#[test]
+fn an_in_process_mcp_cannot_write_into_the_daemons_audit_log() {
+    // mutation check: take no writer lock in `FileLog::open_with` and this mcp starts on the daemon's log
+    let d = Daemon::start(&["--ask", "TextEdit"]);
+    let o = bin().args(["mcp", "--fake", "--ask", "TextEdit", "--elicit-approvals", "--audit"]).arg(&d.audit).stdin(Stdio::null()).output().unwrap();
+    assert!(!o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("already being written"), "{}", String::from_utf8_lossy(&o.stderr));
+    let vo = bin().args(["audit", "--verify", "--audit"]).arg(&d.audit).output().unwrap();
+    assert!(vo.status.success(), "{}", String::from_utf8_lossy(&vo.stdout));
+}

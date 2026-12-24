@@ -157,7 +157,9 @@ row, both ways round, and each rule mutation-checked (removed, test fails, resto
 While `mcp` or `daemon` runs, the policy file is read again and swapped in whole when its **content** changes:
 
 - **The daemon** looks every 500 ms (`DESKHAND_POLICY_POLL_MS`, 50 ms to 60 s; `--no-policy-reload` turns watching off). **An in-process `deskhand mcp`** reads it
-  before every request, so a change is in force for the very next call. A client of a daemon (`deskhand mcp --daemon`) has no
+  before every request, so a change is in force for the very next call; with `--elicit-approvals` too, where it reads it before
+  each request the client sends, never for the client's answer to an elicitation and never while a call waits for that
+  answer (the change counts from the next request). A client of a daemon (`deskhand mcp --daemon`) has no
   file of its own: the daemon's is the one that counts.
 - **A change is a different SHA-256** of the bytes, not a new modification time. Saving the same bytes again is no change. A
   change of who can write the file is one too: a `chmod` that lets other users change it blocks everything at the next poll,

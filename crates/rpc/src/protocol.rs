@@ -171,10 +171,16 @@ struct BatchBeginParams { steps: usize, #[serde(default)] rollback: bool }
 struct ActParams { app: String, action: WireAction, #[serde(default)] approval_id: Option<String> }
 
 #[derive(Deserialize)]
-struct ApprovalsListParams { #[serde(default)] since: Option<u64>, #[serde(default)] all: bool, #[serde(default)] client: Option<String> }
+struct ApprovalsListParams {
+    #[serde(default)] since: Option<u64>,
+    #[serde(default)] all: bool,
+    #[serde(default)] client: Option<String>,
+    /// Attach as an approver for this one session only (MCP elicitation). Only read on the call that attaches.
+    #[serde(default)] for_session: Option<String>,
+}
 
 #[derive(Deserialize)]
-struct ApprovalsDecideParams { id: String, decision: String, #[serde(default)] client: Option<String> }
+struct ApprovalsDecideParams { id: String, decision: String, #[serde(default)] client: Option<String>, #[serde(default)] reason: Option<String> }
 
 #[derive(Deserialize)]
 struct OpenParams {
@@ -716,18 +722,18 @@ fn approvals_method<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Val
             }
         };
     }
-    let (client, list, decide) = if method == "approvals.list" {
+    let (client, scope, list, decide) = if method == "approvals.list" {
         let l = parse!(ApprovalsListParams);
-        (l.client.clone(), Some(l), None)
+        (l.client.clone(), l.for_session.clone(), Some(l), None)
     } else {
         let d = parse!(ApprovalsDecideParams);
         if d.decision != "approve" && d.decision != "deny" {
             return err(id, INVALID_PARAMS, "invalid params: decision must be \"approve\" or \"deny\"", None);
         }
-        (d.client.clone(), None, Some(d))
+        (d.client.clone(), None, None, Some(d))
     };
     if conn.approver.is_none() {
-        match hub.attach_approver(client.as_deref().unwrap_or("")) {
+        match hub.attach_approver_for(client.as_deref().unwrap_or(""), scope.as_deref()) {
             Ok(who) => conn.approver = Some(who),
             Err(c) => return app_err(id, c, c.as_str()),
         }
@@ -735,12 +741,12 @@ fn approvals_method<P: Platform>(hub: &mut Hub<P>, conn: &mut ConnState, id: Val
     let who = conn.approver.clone().unwrap_or_default();
     if let Some(l) = list {
         return match hub.approvals_list(&who, l.since, l.all) {
-            Ok(v) => ok(id, json!({"approver": who, "approvals": v})),
+            Ok(v) => ok(id, json!({"approver": who, "prompt_only": hub.prompt_only(), "approvals": v})),
             Err(c) => app_err(id, c, c.as_str()),
         };
     }
     let d = decide.expect("one of the two");
-    match hub.approvals_decide(&who, &d.id, d.decision == "approve") {
+    match hub.approvals_decide_with_reason(&who, &d.id, d.decision == "approve", d.reason.as_deref()) {
         Ok(v) => ok(id, serde_json::to_value(v).unwrap_or(Value::Null)),
         Err(c) => app_err(id, c, c.as_str()),
     }

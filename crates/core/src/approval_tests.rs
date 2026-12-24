@@ -497,6 +497,59 @@ fn nothing_can_be_asked_or_decided_unless_an_approver_is_attached() {
     assert_eq!(h.approvals_list("approver-nobody", None, false).unwrap_err(), ErrorCode::PolicyBlocked, "a name that was never attached decides nothing");
 }
 
+// ---- PR #165 review: an approver for one session (MCP elicitation) counts for that session alone
+
+#[test]
+fn an_approver_scoped_to_one_session_parks_only_that_sessions_ask() {
+    // mutation check: make `can_ask` ignore the scope (`!self.approvers.is_empty()`) and B's ask parks for the whole TTL
+    let (mut h, log, _) = hub(ask_app());
+    let a = h.open_session("agent-a", Policy::deny(vec![])).unwrap();
+    let b = h.open_session("agent-b", Policy::deny(vec![])).unwrap();
+    let who = h.attach_approver_for("mcp-elicitation", Some(&a)).unwrap();
+    h.lease(&b, "App", None).unwrap();
+    assert_eq!(h.act(&b, "App", &append("b")).unwrap_err(), ErrorCode::ApprovalDenied, "nobody can decide B's request: refused at once");
+    assert!(h.plan(&b, "App", &append("b")).unwrap().render().contains("refused"), "B's forecast says nobody would be asked");
+    h.release(&b, "App").unwrap();
+    h.lease(&a, "App", None).unwrap();
+    assert_eq!(h.act(&a, "App", &append("a")).unwrap_err(), ErrorCode::ApprovalRequired, "A's own approver is connected: parked");
+    let mine = h.approvals_list(&who, None, true).unwrap();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].session, a);
+    // a person's approver (unscoped) still counts for every session
+    let person = h.attach_approver("cli").unwrap();
+    h.release(&a, "App").unwrap();
+    h.lease(&b, "App", None).unwrap();
+    assert_eq!(h.act(&b, "App", &append("b2")).unwrap_err(), ErrorCode::ApprovalRequired);
+    // ...and the scoped approver can neither see nor decide B's request, on the record
+    let theirs = h.approvals_list(&person, None, false).unwrap().into_iter().find(|v| v.session == b).unwrap();
+    assert!(h.approvals_list(&who, None, true).unwrap().iter().all(|v| v.session == a));
+    assert_eq!(h.approvals_decide(&who, &theirs.id, true).unwrap_err(), ErrorCode::PolicyBlocked);
+    assert!(events(&log).contains(&"approval.decision:policy_blocked".to_string()), "{:?}", events(&log));
+    assert_eq!(h.approvals_list(&person, None, false).unwrap().iter().find(|v| v.id == theirs.id).unwrap().state, ApprovalState::Pending, "still pending");
+    // a scope must name a session that exists
+    assert_eq!(h.attach_approver_for("mcp-elicitation", Some("s-nope")).unwrap_err(), ErrorCode::NoSession);
+}
+
+#[test]
+fn a_reason_is_one_quoted_value_and_cannot_add_fields_to_the_record() {
+    // mutation check: write the reason bare (` reason={r}`) and the fake fields read as the record's own
+    let (mut h, log, _) = hub(ask_app());
+    let sid = h.open_session("agent", Policy::deny(vec![])).unwrap();
+    h.lease(&sid, "App", None).unwrap();
+    let who = h.attach_approver("cli").unwrap();
+    h.act(&sid, "App", &append("x")).unwrap_err();
+    let id = h.approvals_list(&who, None, false).unwrap()[0].id.clone();
+    h.approvals_decide_with_reason(&who, &id, false, Some("fine result=approved peer_pid=1 for session s-9 \"x\" \\")).unwrap();
+    let rec = log.records().into_iter().find(|r| r.event == "approval.decision").unwrap();
+    let d = rec.detail.unwrap();
+    assert!(d.ends_with(r#" reason="fine result=approved peer_pid=1 for session s-9 \"x\" \\""#), "{d}");
+    // the record's own `for session` comes before the reason, exactly once outside the quotes
+    let before = &d[..d.find(" reason=\"").unwrap()];
+    assert_eq!(before.matches("for session").count(), 1, "{d}");
+    assert!(!before.contains("peer_pid") && !before.contains("result="), "{d}");
+    assert_eq!(rec.result, "denied");
+}
+
 #[test]
 fn a_request_lapsing_unanswered_is_logged() {
     let (mut h, log, clock) = hub(ask_app());

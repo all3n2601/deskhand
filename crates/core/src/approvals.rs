@@ -619,6 +619,71 @@ pub fn describe_capability_for_person(req: &Capability, tab: Option<&str>) -> St
     }
 }
 
+/// Strip control, bidi, zero-width and invisible format characters from text that may originate from
+/// untrusted app content (titles, summaries, reasons), collapse line breaks/tabs/whitespace to single
+/// spaces, and cap the result to at most `max_chars` Unicode scalar values (appending `"..."` when cut
+/// and `max_chars > 3`).
+pub fn sanitize_untrusted(s: &str, max_chars: usize) -> String {
+    fn is_invisible_or_bidi(c: char) -> bool {
+        matches!(c as u32,
+            0x00ad | 0x034f | 0x061c | 0x115f | 0x1160 | 0x180e | 0x3164 | 0xffa0 | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064
+            | 0x2066..=0x206f | 0xfe00..=0xfe0f | 0xfeff | 0xe0000..=0xe0fff)
+    }
+    let mut cleaned = String::with_capacity(s.len());
+    let mut prev_space = true; // trims leading whitespace
+    for c in s.chars() {
+        if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' | ' ') {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if c.is_control() || is_invisible_or_bidi(c) {
+            continue;
+        }
+        cleaned.push(c);
+        prev_space = false;
+    }
+    if cleaned.ends_with(' ') { cleaned.pop(); }
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    if max_chars <= 3 {
+        return cleaned.chars().take(max_chars).collect();
+    }
+    let mut out: String = cleaned.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_untrusted;
+
+    #[test]
+    fn strips_controls_bidi_zero_width_and_collapses_line_breaks() {
+        let hostile = "  Send\r\n\t\u{2028}now\u{2029}\u{0}\u{1b}[2J\u{85}\u{9b}\u{202e}txt\u{202a}\u{202c}\u{2066}\u{2069}\u{200b}\u{200e}\u{200f}\u{061c}\u{feff}\u{00ad}\u{e0041}!  ";
+        let got = sanitize_untrusted(hostile, 200);
+        assert_eq!(got, "Send now [2Jtxt!");
+        // the fillers that draw as nothing (combining grapheme joiner, the Hangul fillers)
+        assert_eq!(sanitize_untrusted("a\u{34f}\u{115f}\u{1160}\u{3164}\u{ffa0}b", 10), "ab");
+        assert!(!got.chars().any(|c| c.is_control()));
+        for bad in ['\u{202e}', '\u{202a}', '\u{202c}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200e}', '\u{200f}', '\u{061c}', '\u{feff}', '\u{00ad}', '\u{e0041}', '\n', '\r', '\t', '\u{2028}', '\u{2029}'] {
+            assert!(!got.contains(bad), "leaked U+{:04X} in {got:?}", bad as u32);
+        }
+    }
+
+    #[test]
+    fn caps_length_on_unicode_boundaries_with_ellipsis() {
+        assert_eq!(sanitize_untrusted("abcdef", 6), "abcdef");
+        assert_eq!(sanitize_untrusted("abcdefg", 6), "abc...");
+        assert_eq!(sanitize_untrusted("héllo wörld", 7), "héll...");
+        assert_eq!(sanitize_untrusted("abcdef", 3), "abc");
+        assert_eq!(sanitize_untrusted("abcdef", 0), "");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

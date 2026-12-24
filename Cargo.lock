@@ -289,6 +289,7 @@ dependencies = [
  "deskhand-core",
  "deskhand-rpc",
  "deskhand-trace",
+ "getrandom",
  "serde",
  "serde_json",
 ]

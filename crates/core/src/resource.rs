@@ -52,9 +52,11 @@ pub fn describe_for_person(raw: &str) -> String {
     let lower: String = v.chars().take(7).collect::<String>().to_ascii_lowercase();
     if lower == "mailto:" {
         let to = v[7..].split(['?', '#']).next().unwrap_or("");
-        return format!("a mail link to {}", crate::shown(to));
+        return format!("a mail link to {}", crate::quote(to));
     }
-    if v.starts_with('/') { return format!("the file {}", crate::shown(v)); }
+    // always quoted, even when quoting changes nothing: a value with spaces is then one value to a reader that
+    // strips quoted values (an OS notification), not words that look like the summary's own
+    if v.starts_with('/') { return format!("the file {}", crate::quote(v)); }
     describe_raw(v)
 }
 
@@ -281,8 +283,8 @@ mod tests {
         assert!(matches!(resolve("~", "/", there), Err(Refusal::Invalid(_))));
         assert_eq!(describe_raw("file:///Users/me/secret-plans/q3.pdf"), "a file");
         assert_eq!(describe_raw("https://a.test/p?token=SECRET"), "https://a.test");
-        assert_eq!(describe_for_person("mailto:ann@b.test?subject=hi&body=secret"), "a mail link to ann@b.test");
-        assert_eq!(describe_for_person("/Users/me/plans/q3.pdf"), "the file /Users/me/plans/q3.pdf");
+        assert_eq!(describe_for_person("mailto:ann@b.test?subject=hi&body=secret"), "a mail link to \"ann@b.test\"");
+        assert_eq!(describe_for_person("/Users/me/plans/q3.pdf"), "the file \"/Users/me/plans/q3.pdf\"");
         assert_eq!(describe_for_person("https://a.test/p?token=SECRET#x"), "https://a.test");
     }
 

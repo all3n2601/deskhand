@@ -410,3 +410,46 @@ fn a_daemon_from_before_window_leases_is_not_taken_for_one_and_the_app_lease_it_
     drop(a);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The same flow through `serve_stdio_eliciting` with elicitation turned on (PR #165): the elicitation wrapper must hand
+/// window leases, lease listings and the person's take-back on to the daemon client, or they read as unsupported or lost.
+#[test]
+fn window_leases_and_a_take_back_work_the_same_with_elicitation_on() {
+    // mutation check: drop any of the three forwards in `Eliciting`'s `Backend` impl and this fails
+    use std::io::{BufRead, BufReader, Write};
+    let rig = Rig::start("eliciting");
+    let (mut to_server, server_in) = {
+        let (r, w) = std::io::pipe().unwrap();
+        (w, r)
+    };
+    let (server_out_r, server_out_w) = std::io::pipe().unwrap();
+    let mut bridge = rig.bridge();
+    let sid = bridge.session_id().unwrap().to_string();
+    let sock = rig.sock.clone();
+    let server = std::thread::spawn(move || {
+        let mode = deskhand_mcp::ElicitMode::Remote(Box::new(deskhand_mcp::RemoteDecider::new(sock, sid)));
+        deskhand_mcp::serve_stdio_eliciting(&mut bridge, server_in, server_out_w, mode).unwrap();
+    });
+    let mut from_server = BufReader::new(server_out_r);
+    let mut n = 0;
+    let mut call = |method: &str, params: Value| -> Value {
+        n += 1;
+        writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": n, "method": method, "params": params})).unwrap();
+        to_server.flush().unwrap();
+        let mut line = String::new();
+        from_server.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let r = call("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {"elicitation": {"form": {}}}}));
+    assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
+    let text = |r: &Value| r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    let t = text(&call("tools/call", json!({"name": "manage_window", "arguments": lease("0")})));
+    assert!(t.starts_with("leased window [0]"), "{t}");
+    let t = text(&call("tools/call", json!({"name": "list_windows", "arguments": {"app": APP}})));
+    assert!(t.contains("[0] \"Notes\": you,"), "the lease listing: {t}");
+    rig.person().take_back(APP, Some("0"), Some(60_000)).unwrap();
+    let t = text(&call("tools/call", json!({"name": "append_text", "arguments": append("0.1", "late")})));
+    assert!(t.starts_with("error: no_lease: the person has taken this back"), "{t}");
+    drop(to_server);
+    server.join().unwrap();
+}
