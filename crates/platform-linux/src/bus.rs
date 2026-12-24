@@ -151,7 +151,21 @@ pub struct XState {
     /// When this process last sent input of its own (XTEST, through `send_chord`): the X server's idle counter cannot tell it
     /// from the person's.
     own_input: Mutex<Option<std::time::Instant>>,
+    /// When this process first saw each window it was asked to picture (see `capture`).
+    first_seen: Mutex<HashMap<u32, std::time::Instant>>,
+    /// Why the last capture was refused, beyond its code (taken by `take_capture_detail`).
+    capture_detail: Mutex<Option<&'static str>>,
 }
+
+/// How long a window this process has not pictured before is given to paint itself first (see `XState::capture`).
+pub const NEW_WINDOW_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long the app is given to answer the repaint request before its pixels are read.
+pub const REPAINT_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+/// How many windows' first sighting is remembered before the record starts over.
+const FIRST_SEEN_MAX: usize = 4096;
+
+/// How much longer to wait before picturing a window first seen `age` ago (nothing once it has had `NEW_WINDOW_SETTLE`).
+pub(crate) fn settle_wait(age: std::time::Duration) -> std::time::Duration { NEW_WINDOW_SETTLE.saturating_sub(age) }
 
 #[derive(Default)]
 struct XSlot {
@@ -214,11 +228,32 @@ impl XState {
 
     /// The pixels of `area` on the screen (see `X11::capture`). A failed connection is dropped like any other.
     // NOT verified outside CI: exercised only by the `docker-sandbox` job's smoke test (docker/smoke.sh), on Xvfb.
+    ///
+    /// Pixels the window has not painted yet are whatever was on the screen there before (X keeps no picture of a window
+    /// without a compositing manager, and a toolkit window has no background of its own): right after it is mapped, or right
+    /// after another window over it went away, they can be another app's. Two things make that unlikely, neither makes it
+    /// impossible: a window this process has not pictured before is given `NEW_WINDOW_SETTLE` from its first sighting, and
+    /// every capture first asks the window to paint itself again (`X11::request_repaint`) and waits `REPAINT_WAIT`. An app
+    /// that does not paint in that time (hung, slow) can still show stale pixels.
     pub fn capture(&self, window: u32, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
-        let r = self.with_x(|x| match x.capture(window, area) { Err(ErrorCode::Unavailable) => Err(()), r => Ok(r) });
+        let age = {
+            let mut seen = self.first_seen.lock().unwrap_or_else(|p| p.into_inner());
+            if seen.len() >= FIRST_SEEN_MAX && !seen.contains_key(&window) { seen.clear(); }
+            seen.entry(window).or_insert_with(std::time::Instant::now).elapsed()
+        };
+        std::thread::sleep(settle_wait(age));
+        if self.with_x(|x| x.request_repaint(window)).is_none() { return Err(ErrorCode::Unavailable); }
+        std::thread::sleep(REPAINT_WAIT);
+        let r = self.with_x(|x| {
+            let r = x.capture(window, area);
+            *self.capture_detail.lock().unwrap_or_else(|p| p.into_inner()) = x.take_refusal();
+            match r { Err(ErrorCode::Unavailable) => Err(()), r => Ok(r) }
+        });
         let (bounds, w, h, bgra) = r.unwrap_or(Err(ErrorCode::Unavailable))?;
         Ok(crate::model::Picture { bounds, width: u32::from(w), height: u32::from(h), bgra })
     }
+
+    pub fn take_capture_detail(&self) -> Option<&'static str> { self.capture_detail.lock().unwrap_or_else(|p| p.into_inner()).take() }
 
     fn note_own_input(&self) { *self.own_input.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now()); }
 }
@@ -709,6 +744,7 @@ impl A11y for LazyBus {
         if self.session() != Session::X11 { return Err(ErrorCode::Unsupported); }
         self.x.capture(window, area)
     }
+    fn capture_detail(&self) -> Option<String> { self.x.take_capture_detail().map(str::to_string) }
     fn ocr_recognizer(&self) -> Option<Arc<dyn deskhand_core::ocr::shot::Recognizer>> {
         // tesseract if it is installed (it says what to install if not), over the window picture `x_capture` takes: see `ocr`
         Some(Arc::new(crate::ocr::Tesseract::on_path()))
@@ -753,5 +789,19 @@ mod tests {
         assert_eq!(k("org.a11y.atspi.Event.Object", "StateChanged", "focused"), "object:state-changed:focused");
         assert_eq!(k("org.a11y.atspi.Event.Object", "PropertyChange", "accessible-name"), "object:property-change:accessible-name");
         assert_eq!(k("org.a11y.atspi.Event.Window", "Create", ""), "window:create");
+    }
+}
+
+#[cfg(test)]
+mod capture_settle_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_window_seen_for_the_first_time_is_given_time_to_paint_and_an_old_one_none() {
+        assert_eq!(settle_wait(Duration::ZERO), NEW_WINDOW_SETTLE);
+        assert_eq!(settle_wait(Duration::from_millis(100)), NEW_WINDOW_SETTLE - Duration::from_millis(100));
+        assert_eq!(settle_wait(NEW_WINDOW_SETTLE), Duration::ZERO);
+        assert_eq!(settle_wait(Duration::from_secs(60)), Duration::ZERO);
     }
 }

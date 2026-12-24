@@ -87,7 +87,7 @@ pub fn list() -> Value {
         {
             "name": "screenshot",
             "title": "App screenshot",
-            "description": "A picture of the app's main window (the app need not be in front). The text gives the window's origin, size and pixels per point (screen point = origin + pixel / scale). Use only for what the tree cannot say (images, canvases, charts): read_tree is far cheaper. It shows whatever is in the window, passwords and private content included, so it is refused for apps the policy blocks. Needs Screen Recording permission (`doctor`).",
+            "description": "A picture of the app's main window (the app need not be in front). The text gives the window's origin, size and pixels per point (screen point = origin + pixel / scale). Use only for what the tree cannot say (images, canvases, charts): read_tree is far cheaper. It shows whatever is in the window, passwords and private content included, so it is refused for apps the policy blocks. Take it once the window settles. Needs Screen Recording permission (`doctor`).",
             "inputSchema": {"type": "object", "properties": {
                 "app": app(),
                 "max_side": {"type": "integer", "minimum": 64, "maximum": 4096, "description": "Longest side in pixels (default 1568)"}
@@ -97,7 +97,7 @@ pub fn list() -> Value {
         {
             "name": "ocr",
             "title": "Read text from pixels",
-            "description": "Read the text in the app's main window from its picture (the app need not be in front), as `[oN] AXPixelText \"text\" @x,y wxh` in screen points, in reading order. For what the tree cannot say (canvas, game, image); positions are approximate and a word can be misread. Aim click_at, hover, drag or scroll at an `id`; press and set_value cannot. It shows whatever is in the window, passwords included. macOS (needs Screen Recording, `doctor`), Windows and Linux X11 (needs tesseract); Wayland answers unsupported.",
+            "description": "Read the text in the app's main window from its picture (the app need not be in front), as `[oN] AXPixelText \"text\" @x,y wxh` in screen points, in reading order. For what the tree cannot say (canvas, game, image); positions are approximate and a word can be misread. Aim click_at, hover, drag or scroll at an `id`; press and set_value cannot. It shows whatever is in the window, passwords included. macOS (Screen Recording, `doctor`), Windows, Linux X11 (tesseract); Wayland: unsupported. Read settled windows.",
             "inputSchema": {"type": "object", "properties": {"app": app()}, "required": ["app"]},
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },

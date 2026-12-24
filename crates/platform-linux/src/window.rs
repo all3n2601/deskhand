@@ -195,6 +195,18 @@ mod tests {
         assert!(w.a11y.captured.lock().unwrap().is_empty());
     }
 
+    /// An X11 refusal (here: a compositing manager) reaches `ocr` with its reason, and nothing is pictured.
+    #[test]
+    fn an_x11_capture_refusal_says_why_in_ocr() {
+        let p = desk(Session::X11);
+        *p.a11y.capture_refusal.lock().unwrap() = Some(crate::x11::COMPOSITING.to_string());
+        let ocr = deskhand_core::Platform::pixel_provider(&p).expect("a reader");
+        assert_eq!(ocr.read_region("Gedit").unwrap_err(), ErrorCode::Unsupported);
+        assert!(ocr.failure_detail().is_some_and(|d| d.contains("compositing manager")), "{:?}", ocr.failure_detail());
+        assert_eq!(p.capability(&Capability::Screenshot { app: "Gedit".into(), max_side: None }).unwrap_err(), ErrorCode::Unsupported);
+        assert!(p.a11y.captured.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn every_operation_is_one_ewmh_request_and_is_read_back() {
         let p = desk(Session::X11);

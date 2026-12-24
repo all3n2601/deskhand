@@ -169,6 +169,8 @@ pub trait A11y: Send + Sync {
     /// (see `x11::X11::capture`). It reads the screen and sends nothing to any window. Default: `Unsupported` (Wayland: a
     /// client cannot read other clients' pixels without the person's consent through a portal).
     fn x_capture(&self, _window: u32, _area: Bounds) -> Result<Picture, ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Why the last `x_capture` was refused, when there is more to say than its code (taken). Default: nothing.
+    fn capture_detail(&self) -> Option<String> { None }
     /// The recogniser that reads text from a window's pixels (R2.6), if this transport has one: the real bus gives tesseract,
     /// a mock canned answers. The picture it reads is the one `x_capture` takes (see `shot`). Default: none, and `ocr` is
     /// `unsupported`.
@@ -1303,6 +1305,8 @@ pub mod mock {
         pub screen: Arc<Mutex<Vec<ScreenText>>>,
         /// Every window and area `x_capture` was asked for.
         pub captured: Mutex<Vec<(u32, Bounds)>>,
+        /// When set, `x_capture` is refused (`Unsupported`) with this reason, as the real one is under a compositing manager.
+        pub capture_refusal: Mutex<Option<String>>,
     }
 
     /// The X11 side of the mock: which window is active, what the accessibility tree calls each window's app, the idle
@@ -1428,6 +1432,7 @@ pub mod mock {
                 tesseract_installed: true,
                 screen: Default::default(),
                 captured: Default::default(),
+                capture_refusal: Default::default(),
             }
         }
         /// Deliver a raw event to every live watcher.
@@ -1700,10 +1705,12 @@ pub mod mock {
         /// A picture of the area, white, one pixel to a point, on an X11 session (as the real one, `Unsupported` elsewhere).
         fn x_capture(&self, window: u32, area: Bounds) -> Result<crate::model::Picture, ErrorCode> {
             if self.session != Session::X11 { return Err(ErrorCode::Unsupported); }
+            if self.capture_refusal.lock().unwrap().is_some() { return Err(ErrorCode::Unsupported); }
             self.captured.lock().unwrap().push((window, area));
             let (w, h) = (area.w.max(0) as u32, area.h.max(0) as u32);
             Ok(crate::model::Picture { bounds: area, width: w, height: h, bgra: vec![255; (w * h * 4) as usize] })
         }
+        fn capture_detail(&self) -> Option<String> { self.capture_refusal.lock().unwrap().clone() }
         fn ocr_recognizer(&self) -> Option<Arc<dyn deskhand_core::ocr::shot::Recognizer>> {
             use deskhand_core::ocr::shot::{Failure, Recognizer, Shot};
             use deskhand_core::ocr::Observation;

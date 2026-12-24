@@ -7,6 +7,7 @@
 use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as _;
 use x11rb::protocol::shape::{ConnectionExt as _, SK};
+use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use crate::model::XWindow;
 use deskhand_core::{Bounds, WindowOp};
 use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState};
@@ -23,6 +24,8 @@ pub struct X11 {
     /// Which of the server's screens `root` is (the one `DISPLAY` names).
     screen: usize,
     active_atom: u32,
+    /// Why the last `capture` was refused, when there is more to say than its code (taken by `take_refusal`).
+    refusal: std::sync::Mutex<Option<&'static str>>,
 }
 
 impl X11 {
@@ -31,7 +34,7 @@ impl X11 {
         let (conn, screen) = RustConnection::connect(None).ok()?;
         let root = conn.setup().roots.get(screen)?.root;
         let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
-        Some(Self { conn, root, screen, active_atom })
+        Some(Self { conn, root, screen, active_atom, refusal: Default::default() })
     }
 
     /// The window the window manager says is active: `Ok(Some(0))` none is, `Ok(None)` the property is not there (no window
@@ -127,7 +130,13 @@ impl X11 {
         let stack = self.prop32(self.root, stacking, AtomEnum::WINDOW, 4096)?;
         let active = self.active_window()?.unwrap_or(0);
         // the process's windows, in stacking order (bottom to top), so the last one is the top
-        let mine: Vec<u32> = clients.iter().copied().filter(|w| self.prop32(*w, pid_atom, AtomEnum::CARDINAL, 1).ok().and_then(|v| v.first().copied()) == Some(pid)).collect();
+        let xres = x11rb::connection::RequestConnection::extension_information(&self.conn, x11rb::protocol::res::X11_EXTENSION_NAME).map_err(|_| ())?.is_some();
+        let mut mine = vec![];
+        for &w in &clients {
+            let claimed = self.prop32(w, pid_atom, AtomEnum::CARDINAL, 1)?.first().copied();
+            let known = if xres { self.client_pid(w)? } else { None };
+            if owner_pid(known, claimed) == Some(pid) { mine.push(w); }
+        }
         let top = stack.iter().rev().copied().find(|w| mine.contains(w));
         let mut out = Vec::with_capacity(mine.len());
         for w in mine {
@@ -140,6 +149,17 @@ impl X11 {
         }
         out.sort_by_key(|w| w.id);
         Ok(Some(out))
+    }
+
+    /// The process of the X client that created `window`, as the server knows it from the client's local connection
+    /// (X-Resource `LOCAL_CLIENT_PID`); `None` when the server cannot tell (a remote client, an old server).
+    fn client_pid(&self, window: u32) -> Result<Option<u32>, ()> {
+        let spec = [ClientIdSpec { client: window, mask: ClientIdMask::LOCAL_CLIENT_PID }];
+        match self.conn.res_query_client_ids(&spec).map_err(|_| ())?.reply() {
+            Ok(r) => Ok(r.ids.iter().find(|i| i.spec.mask == ClientIdMask::LOCAL_CLIENT_PID).and_then(|i| i.value.first().copied())),
+            Err(ReplyError::X11Error(_)) => Ok(None),
+            Err(_) => Err(()),
+        }
     }
 
     /// Where a window's client area is on the screen: its size, and its corner translated to the root window (the
@@ -216,6 +236,28 @@ pub(crate) fn bgrx_to_bgra(mut data: Vec<u8>, w: u16, h: u16) -> Option<Vec<u8>>
     for px in data.as_chunks_mut::<4>().0 { px[3] = 0xff; }
     Some(data)
 }
+
+/// The most windows stacked above the pictured one (mapped or not) that a capture asks about, under the server grab.
+pub const MAX_ABOVE: usize = 256;
+
+pub const TOO_MANY_WINDOWS: &str = "there are more than 256 windows stacked above this one, so it is not pictured (asking about each would hold up the display)";
+pub const TOO_MANY_RECTS: &str = "the windows over this one, or its shape, are made of more than 4096 rectangles, so it is not pictured";
+pub const COMPOSITING: &str = "a compositing manager runs on this display (it owns _NET_WM_CM_Sn), and a translucent window could show what is under it, so no window is pictured here";
+pub const PIXEL_LAYOUT: &str = "this display's pixel layout is not 32-bit true colour (BGRX), which is the only one read";
+
+/// The children of the root stacked above `top` (bottom to top), `Ok(None)` when `top` is not one of them, `Err` when there
+/// are more than `MAX_ABOVE`.
+pub(crate) fn children_above(kids: &[u32], top: u32) -> Result<Option<&[u32]>, ()> {
+    let Some(at) = kids.iter().position(|k| *k == top) else { return Ok(None) };
+    let above = &kids[at + 1..];
+    if above.len() > MAX_ABOVE { return Err(()); }
+    Ok(Some(above))
+}
+
+/// Which process a window belongs to: what the X server knows of the client that made it (X-Resource), else what the window
+/// says of itself (`_NET_WM_PID`, which any client can set to any number). A window whose two answers disagree goes by the
+/// server's.
+pub(crate) fn owner_pid(known: Option<u32>, claimed: Option<u32>) -> Option<u32> { known.or(claimed) }
 
 /// The most rectangles a picture is cut by (the windows above it, or one SHAPE region): more is refused rather than processed,
 /// so a window with a pathological shape cannot make a capture slow.
@@ -318,39 +360,76 @@ impl X11 {
     }
 
     /// The outer rectangles of every mapped window stacked above `top` (a child of the root), override-redirect ones (menus,
-    /// tooltips, notifications) included: everything that can lie over the pictured window. `None`: `top` is not there.
-    fn windows_above(&self, top: u32) -> Result<Option<Vec<Bounds>>, ()> {
-        let kids = self.conn.query_tree(self.root).map_err(|_| ())?.reply().map_err(|_| ())?.children; // bottom to top
-        let Some(at) = kids.iter().position(|k| *k == top) else { return Ok(None) };
+    /// tooltips, notifications) included: everything that can lie over the pictured window. `Ok(None)`: `top` is not there.
+    /// Runs under the server grab, so it is bounded: more than `MAX_ABOVE` windows above (mapped or not) is refused
+    /// (`Unsupported`) before any of them is asked about, and the questions are sent all at once and then answered.
+    fn windows_above(&self, top: u32) -> Result<Option<Vec<Bounds>>, deskhand_core::ErrorCode> {
+        use deskhand_core::ErrorCode;
+        let kids = self.conn.query_tree(self.root).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(|_| ErrorCode::Unavailable)?.children; // bottom to top
+        let above = match children_above(&kids, top) {
+            Ok(Some(a)) => a,
+            Ok(None) => return Ok(None),
+            Err(()) => { self.refuse(TOO_MANY_WINDOWS); return Err(ErrorCode::Unsupported); }
+        };
+        let attrs: Vec<_> = above.iter().map(|k| self.conn.get_window_attributes(*k)).collect::<Result<_, _>>().map_err(|_| ErrorCode::Unavailable)?;
+        let mut mapped = vec![];
+        for (k, c) in above.iter().zip(attrs) {
+            match c.reply() {
+                Ok(a) if a.map_state == MapState::VIEWABLE => mapped.push(*k),
+                Ok(_) | Err(ReplyError::X11Error(_)) => {} // not on the screen, or gone
+                Err(_) => return Err(ErrorCode::Unavailable),
+            }
+        }
+        let geoms: Vec<_> = mapped.iter().map(|k| self.conn.get_geometry(*k)).collect::<Result<_, _>>().map_err(|_| ErrorCode::Unavailable)?;
         let mut out = vec![];
-        for &k in &kids[at + 1..] {
-            if !self.viewable(k)? { continue; }
-            let g = match self.conn.get_geometry(k).map_err(|_| ())?.reply() { Ok(g) => g, Err(ReplyError::X11Error(_)) => continue, Err(_) => return Err(()) };
-            let border = i32::from(g.border_width) * 2;
-            out.push(Bounds::new(i32::from(g.x), i32::from(g.y), i32::from(g.width) + border, i32::from(g.height) + border));
+        for c in geoms {
+            match c.reply() {
+                Ok(g) => {
+                    let border = i32::from(g.border_width) * 2;
+                    out.push(Bounds::new(i32::from(g.x), i32::from(g.y), i32::from(g.width) + border, i32::from(g.height) + border));
+                }
+                Err(ReplyError::X11Error(_)) => {}
+                Err(_) => return Err(ErrorCode::Unavailable),
+            }
         }
         Ok(Some(out))
+    }
+
+    fn refuse(&self, why: &'static str) { *self.refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(why); }
+
+    /// Why the last `capture` was refused, if it said (taken).
+    pub fn take_refusal(&self) -> Option<&'static str> { self.refusal.lock().unwrap_or_else(|p| p.into_inner()).take() }
+
+    /// Ask the window to paint itself again: `ClearArea` with exposures over the whole window, which for a window with no
+    /// background (most toolkits' windows) changes nothing on the screen and sends the window an `Expose`, so pixels it had
+    /// not painted yet (left from whatever was there before it was mapped or uncovered) are painted over by the app. No key,
+    /// no pointer, no focus. The app paints when it gets round to it: see `XState::capture` for the wait.
+    pub fn request_repaint(&self, window: u32) -> Result<(), ()> {
+        self.conn.clear_area(true, window, 0, 0, 0, 0).map_err(|_| ())?;
+        self.conn.flush().map_err(|_| ())
     }
 
     /// What is on the screen in `area` (root coordinates: the client area of `window`, as `client_windows` gives it), as
     /// BGRA rows from the top: `(bounds actually pictured, width, height, pixels)`. It reads the root window, because an X
     /// server without a compositing manager keeps no pixels for the covered part of a window, so the window alone cannot
     /// be read. What lies over it is therefore taken out: every window stacked above `window`'s frame (another app's, a
-    /// menu, a dialog of its own) is painted black where it overlaps, as found before and again after the read, so the
-    /// picture never carries pixels of a window the policy did not judge. Nothing is sent to any window and nothing changes
-    /// on the screen. `Err(Unsupported)`: a pixel layout this does not read; `Err(NotFound)`: the window is gone or the area
+    /// menu, a dialog of its own) is painted black where it overlaps, as found before and again after the read. Pixels the
+    /// window has not painted yet are not detected: they are whatever the screen held there, possibly another app's (see
+    /// `XState::capture` for the wait and repaint request that make that unlikely). Nothing is sent to any window and
+    /// nothing changes on the screen. `Err(Unsupported)`: a pixel layout this does not read; `Err(NotFound)`: the window is gone or the area
     /// is off the screen; `Err(Conflict)`: the window is not mapped or its client area is not `area` (it moved);
     /// `Err(Unavailable)`: the connection failed. The server is grabbed for the checks and the read, so nothing on the screen
     /// changes in between.
     ///
-    /// What lies BELOW the window cannot show: everything outside the window's and its frame's rectangles and SHAPE bounding
-    /// regions is painted black too (a shaded window, rounded corners), and with a compositing manager running, where a
-    /// translucent window would show what is beneath it, the read is refused (`Unsupported`). Reading the window's own
+    /// What lies BELOW the window does not show through: everything outside the window's and its frame's rectangles and
+    /// SHAPE bounding regions is painted black too (a shaded window, rounded corners), and with a compositing manager that sets `_NET_WM_CM_Sn`
+    /// running, where a translucent window would show what is beneath it, the read is refused (`Unsupported`); one that
+    /// does not set it is not detected. Reading the window's own
     /// pixmap through the Composite extension would allow it there, and is not built.
     pub fn capture(&self, window: u32, area: Bounds) -> Result<(Bounds, u16, u16, Vec<u8>), deskhand_core::ErrorCode> {
         use deskhand_core::ErrorCode;
         let layout = self.layout().ok_or(ErrorCode::Unsupported)?;
-        if !layout.is_bgrx() { return Err(ErrorCode::Unsupported); }
+        if !layout.is_bgrx() { self.refuse(PIXEL_LAYOUT); return Err(ErrorCode::Unsupported); }
         let screen = self.conn.setup().roots.get(self.screen).ok_or(ErrorCode::Unavailable)?;
         // Nothing on the screen may change between the checks and the read: the server is grabbed (other clients wait) for the
         // requests only, and let go on every path before any pixel is touched here.
@@ -362,7 +441,7 @@ impl X11 {
         let (x, y, w, h) = raw.clip;
         let mut bgra = bgrx_to_bgra(raw.data, w, h).ok_or(ErrorCode::Unavailable)?;
         // another window over it, or anything outside the window's own region, is painted black (see `keep_mask`)
-        let keep = keep_mask(raw.clip, &raw.above, &raw.masks).ok_or(ErrorCode::Unsupported)?;
+        let Some(keep) = keep_mask(raw.clip, &raw.above, &raw.masks) else { self.refuse(TOO_MANY_RECTS); return Err(ErrorCode::Unsupported) };
         for (px, k) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(keep) { if !k { *px = [0, 0, 0, 0xff]; } }
         Ok((Bounds::new(i32::from(x), i32::from(y), i32::from(w), i32::from(h)), w, h, bgra))
     }
@@ -378,15 +457,15 @@ impl X11 {
         };
         // under a compositing manager a translucent window shows what is below it, which nothing here can take out: refused
         // until the window's own pixmap is read through the Composite extension
-        if self.compositing().map_err(|_| ErrorCode::Unavailable)? { return Err(ErrorCode::Unsupported); }
+        if self.compositing().map_err(|_| ErrorCode::Unavailable)? { self.refuse(COMPOSITING); return Err(ErrorCode::Unsupported); }
         here()?;
         let clip = clip_to_screen(area, sw, sh).ok_or(ErrorCode::NotFound)?;
         let top = self.top_level(window).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
-        let mut above = self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
+        let mut above = self.windows_above(top)?.ok_or(ErrorCode::NotFound)?;
         let (x, y, w, h) = clip;
         let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(|_| ErrorCode::Unavailable)?;
         // what came over the window while it was read is taken out too; a window that went away cannot be told apart
-        above.extend(self.windows_above(top).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?);
+        above.extend(self.windows_above(top)?.ok_or(ErrorCode::NotFound)?);
         here()?;
         let masks = self.visible_masks(window, top).map_err(|_| ErrorCode::Unavailable)?;
         Ok(Raw { clip, data: reply.data, above, masks })
@@ -436,6 +515,25 @@ mod tests {
         // too many rectangles: refused, not processed
         assert!(keep_mask(clip, &vec![Bounds::new(0, 0, 1, 1); MAX_RECTS + 1], &[]).is_none());
         assert!(keep_mask(clip, &[], &[vec![Bounds::new(0, 0, 1, 1); MAX_RECTS + 1]]).is_none());
+    }
+
+    #[test]
+    fn too_many_windows_above_are_refused_before_any_is_asked_about() {
+        let kids: Vec<u32> = (1..=10).collect();
+        assert_eq!(children_above(&kids, 7), Ok(Some(&kids[7..])));
+        assert_eq!(children_above(&kids, 10), Ok(Some(&kids[10..])), "the top one has none above");
+        assert_eq!(children_above(&kids, 99), Ok(None), "not a child of the root");
+        let many: Vec<u32> = (0..=(MAX_ABOVE as u32 + 1)).collect();
+        assert_eq!(children_above(&many, 0), Err(()), "{} above", MAX_ABOVE + 1);
+        assert_eq!(children_above(&many, 1).map(|a| a.map(<[u32]>::len)), Ok(Some(MAX_ABOVE)), "exactly the cap is asked about");
+    }
+
+    #[test]
+    fn a_window_belongs_to_the_process_the_server_knows_not_the_one_it_names() {
+        assert_eq!(owner_pid(Some(7), Some(9)), Some(7), "a window claiming another app's pid");
+        assert_eq!(owner_pid(None, Some(9)), Some(9), "the server cannot tell: the window's own word");
+        assert_eq!(owner_pid(Some(7), None), Some(7));
+        assert_eq!(owner_pid(None, None), None);
     }
 
     #[test]
