@@ -48,6 +48,8 @@ impl<B: Uia> WindowSystem for Win<'_, B> {
             // Windows parks a minimized window far off screen: a position that says nothing is left out
             w.bounds = if facts.minimized { None } else { self.uia.bounds(el) };
             w.minimized = facts.minimized;
+            // the element key is the window's runtime id (its HWND): it stays with the window while the list reorders
+            w.handle = Some(el.clone());
             w.main = facts.top && !facts.minimized;
             w.focused = facts.foreground;
             w.on_screen = !facts.minimized && self.uia.is_offscreen(el) != Some(true);
@@ -150,6 +152,80 @@ mod tests {
         assert!(op(&p, "notepad", "1", WindowOp::Close).unwrap().verified);
         assert_eq!(listed(&p, "notepad").len(), 1, "the closed window is gone");
         assert_eq!(listed(&p, "calc").len(), 1, "another app's windows are untouched");
+    }
+
+    /// Two windows of one app that carry the same title (two untitled documents), in a list that is in z-order like Windows'.
+    fn twins() -> UiaPlatform<Mock> {
+        let items = vec![win("Untitled", 10, 20), win("Untitled", 100, 120), win("Other", 200, 220)];
+        let m = Mock::new(items, vec![("editor".into(), vec![0, 1, 2])]);
+        *m.foreground.lock().unwrap() = Some("editor".into());
+        m.z_moves.store(true, std::sync::atomic::Ordering::SeqCst);
+        UiaPlatform::new(m)
+    }
+    /// The item index behind the window listed at `id`: the order of writes says which window a write reached.
+    fn written_to(p: &UiaPlatform<Mock>) -> Vec<usize> { p.uia.window_writes.lock().unwrap().iter().map(|(i, _)| *i).collect() }
+
+    #[test]
+    fn minimize_and_restore_are_read_back_from_the_same_window_when_the_z_order_moves_the_others() {
+        let p = twins();
+        // minimizing the top window sends it to the bottom: position 0 is now the other "Untitled", which is not minimized
+        let o = op(&p, "editor", "0", WindowOp::Minimize).unwrap_or_else(|e| panic!("minimize read back from another window: {e:?}"));
+        assert!(o.verified, "{}", o.summary);
+        let w = listed(&p, "editor");
+        assert_eq!(w.iter().filter(|w| w.minimized).count(), 1, "{w:?}");
+        let at = w.iter().position(|w| w.minimized).unwrap().to_string();
+        // restoring brings it back to the top, so the window that was at position 0 moves down
+        let o = op(&p, "editor", &at, WindowOp::Restore).unwrap_or_else(|e| panic!("restore read back from another window: {e:?}"));
+        assert!(o.verified, "{}", o.summary);
+        assert!(listed(&p, "editor").iter().all(|w| !w.minimized));
+        assert_eq!(written_to(&p), [0, 0], "both writes reached the window that was meant, and no other");
+    }
+
+    #[test]
+    fn a_minimize_that_the_app_ignores_is_still_verify_failed_even_with_twins() {
+        let p = twins();
+        p.uia.ignore_window_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(op(&p, "editor", "0", WindowOp::Minimize).unwrap_err(), ErrorCode::VerifyFailed);
+        // and an un-minimized twin must not stand in for a window that did not minimize: nothing is minimized anywhere
+        assert!(listed(&p, "editor").iter().all(|w| !w.minimized));
+    }
+
+    #[test]
+    fn move_and_resize_still_verify_after_the_z_order_has_moved() {
+        let p = twins();
+        assert!(op(&p, "editor", "0", WindowOp::Minimize).unwrap().verified);
+        // the other twin is now at the top of the list; it is the one moved and resized
+        let top = listed(&p, "editor")[0].clone();
+        assert!(!top.minimized && top.title == "Untitled");
+        let o = op(&p, "editor", "0", WindowOp::Move { x: 40, y: 60 }).unwrap();
+        assert!(o.verified, "{}", o.summary);
+        let o = op(&p, "editor", "0", WindowOp::Resize { w: 300, h: 200 }).unwrap();
+        assert!(o.verified, "{}", o.summary);
+        let w = &listed(&p, "editor")[0];
+        assert_eq!((w.bounds.map(|b| (b.x, b.y, b.w, b.h)), w.minimized), (Some((40, 60, 300, 200)), false));
+    }
+
+    #[test]
+    fn a_close_that_leaves_the_window_open_behind_a_save_prompt_is_not_verified() {
+        let p = twins();
+        p.uia.close_prompts.store(true, std::sync::atomic::Ordering::SeqCst);
+        // the window is still there, but its title and place are not what they were when it was listed
+        let e = op(&p, "editor", "2", WindowOp::Close).unwrap_err();
+        assert_eq!(e, ErrorCode::VerifyFailed, "a window that is still open is not closed");
+        let w = listed(&p, "editor");
+        assert_eq!(w.len(), 3, "nothing was closed: {w:?}");
+    }
+
+    #[test]
+    fn a_close_of_one_twin_is_verified_when_that_window_is_gone_and_not_when_only_a_look_alike_is() {
+        let p = twins();
+        let o = op(&p, "editor", "0", WindowOp::Close).unwrap();
+        assert!(o.verified, "{}", o.summary);
+        assert_eq!(listed(&p, "editor").len(), 2);
+        // a look-alike that is still open does not count for the window that was asked to close
+        let p = twins();
+        p.uia.ignore_window_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(op(&p, "editor", "1", WindowOp::Close).unwrap_err(), ErrorCode::VerifyFailed);
     }
 
     #[test]

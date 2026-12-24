@@ -643,3 +643,20 @@ Result on this machine: all as expected; the one deviation is finding 5.
 ### Not run, and what is left
 
 WPF and WinUI (no .NET SDK, A3, A4, E); the web-document dialog case in B; typing in a third app during the focus-watch window (D4); the cold OCR, two-session and hung-app items of F; `browser_upload_file` and the per-session lease listing of I; `type_secret` into a real password box; a symlinked policy file; a second monitor, high DPI scaling, Windows 10; MCP elicitation; seeing the toast banner. Everything above was run once; the cache numbers are single runs on one machine.
+
+## Manual checks: window readback (Windows)
+
+`minimize` and `restore` read the window back by its handle (the element's runtime id, the HWND of a top-level window), not by its position in the list, and `close` is verified by that window being gone. What to run, on a Windows desktop, with scratch windows only (never an app that holds the person's work):
+
+1. Compile a scratch variant of `ci/windows/fixture.cs` with `csc.exe` from `C:\Windows\Microsoft.NET\Framework64\v4.0.30319`, named `deskhand-fixture.exe`: three top-level forms in one process (two titled `deskhand-twin`, one titled `deskhand-dirty`), shown with `ShowWithoutActivation` and placed in a screen corner. The `deskhand-dirty` form cancels its close (`FormClosing`, `e.Cancel = true`) and opens a modal "Do you want to save changes?" box with a Cancel button, the way an editor with unsaved text does.
+2. `cargo build --release -p deskhand-cli -j 4`, then drive `deskhand mcp --allow deskhand-fixture` over stdio (`tools/call`).
+3. `list_windows app=deskhand-fixture`: three windows, ids by position, `main` on the top one.
+4. `manage_window op=minimize` on the top `deskhand-twin`. Expect `minimized window [N] ...; verified`, never `verify_failed`. `list_windows` shows that window last, `minimized`, `(no position)`: the list reordered under the caller.
+5. `manage_window op=restore` on the id that `list_windows` now gives the minimized twin. Expect `restored ...; verified`; the list reorders again.
+6. `move` (to 1100,60) and `resize` (320x220) on the twin now at the top of the list: both `verified`.
+7. `manage_window op=close` on `deskhand-dirty`. Expect `verify_failed` with the detail `close was requested but the window is still open, so it is not verified as closed: a prompt may be showing ...`, and never `closed ...; verified`. `list_windows` still lists it; `read_tree` shows the save box (`-- dialog open: only it is shown`).
+8. Answer the box with `press` on its `Cancel` button (a background UI Automation press, no key). The box is gone and the window is still listed.
+9. `manage_window op=close` on a `deskhand-twin` that has no prompt: `closed ...; verified`, and the list is one shorter.
+10. Stop only the scratch fixture process you started.
+
+Run on 24 December 2026, Windows 11 build 26300, release build of this branch: steps 3 to 9 gave the results above. Not run: the old binary against the same fixture (the unit tests reproduce the old behaviour instead: `cargo test -p deskhand-platform-windows window::tests` on the test-only commit fails three tests).

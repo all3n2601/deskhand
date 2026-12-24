@@ -51,15 +51,22 @@ pub struct WindowInfo {
     /// together with the title before a close).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_label: Option<String>,
+    /// A handle that names this window for as long as it exists, where the platform has one (Windows: the element's runtime
+    /// id, which for a top-level window is its HWND). `id` is a position and moves when the windows are reordered; the
+    /// read-back after a write follows this instead, so it looks at the window that was written to and never at a neighbour
+    /// that took its place. Never sent: it only means something inside the process that listed the windows.
+    #[serde(skip)]
+    pub handle: Option<String>,
 }
 
 fn yes() -> bool { true }
 
 impl WindowInfo {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
-        Self { id: id.into(), title: title.into(), bounds: None, minimized: false, fullscreen: false, main: false, focused: false, on_screen: true, close_label: None }
+        Self { id: id.into(), title: title.into(), bounds: None, minimized: false, fullscreen: false, main: false, focused: false, on_screen: true, close_label: None, handle: None }
     }
     pub fn at(mut self, x: i32, y: i32, w: i32, h: i32) -> Self { self.bounds = Some(Bounds::new(x, y, w, h)); self }
+    pub fn with_handle(mut self, handle: impl Into<String>) -> Self { self.handle = Some(handle.into()); self }
 }
 
 /// What to do to a window. Built by `WindowOp::parse`, which checks the numbers.
@@ -251,9 +258,11 @@ fn count_like(windows: &[WindowInfo], w: &WindowInfo) -> usize {
 
 fn near(a: i32, b: i32) -> bool { (a - b).abs() <= TOLERANCE_PT }
 
-/// The window in `after` that is `before` (the one at `id` if it still has the title, else the only one with
-/// that title: minimizing can reorder a list).
+/// The window in `after` that is `before`. With a handle that is the window with the same handle and nothing else: a
+/// neighbour that took its place in the list (minimizing reorders it) is never a stand-in. Without one (a platform whose
+/// windows have no stable handle) it is the one at `id` if it still has the title, else the only one with that title.
 fn locate<'a>(before: &WindowInfo, after: &'a [WindowInfo]) -> Option<&'a WindowInfo> {
+    if let Some(h) = &before.handle { return after.iter().find(|w| w.handle.as_deref() == Some(h.as_str())); }
     if let Some(w) = after.iter().find(|w| w.id == before.id && w.title == before.title) { return Some(w); }
     let same: Vec<&WindowInfo> = after.iter().filter(|w| w.title == before.title).collect();
     if let [w] = same.as_slice() { Some(*w) } else { None }
@@ -274,9 +283,14 @@ pub enum Verdict {
 /// Compare the windows read after a write with what was asked. `before` is the window as it was just before and
 /// `all_before` every window then.
 /// Positions and sizes may differ by `TOLERANCE_PT`. A close is done when fewer windows look like the one
-/// that was closed (ids shift, so it is told by title and place, not by id).
+/// that was closed (ids shift, so it is told by title and place, not by id). A window that has a handle is closed when
+/// no window has that handle any more, and not before: a window that is still open behind a "save changes?" prompt can
+/// have another title or place by then, and must not read as closed.
 pub fn check(op: &WindowOp, before: &WindowInfo, all_before: &[WindowInfo], after: &[WindowInfo]) -> Verdict {
     if matches!(op, WindowOp::Close) {
+        if let Some(h) = &before.handle {
+            return if after.iter().any(|w| w.handle.as_deref() == Some(h.as_str())) { Verdict::NotYet("the window is still open".into()) } else { Verdict::Done };
+        }
         return if count_like(after, before) < count_like(all_before, before) { Verdict::Done } else { Verdict::NotYet("the window is still open".into()) };
     }
     let Some(now) = locate(before, after) else { return Verdict::NotYet("the window could not be found again after the change".into()) };
@@ -337,7 +351,7 @@ pub fn close_risk(w: &WindowInfo, listed_title: Option<&str>) -> Option<CloseRis
 /// Why an operation did not end up as asked, for the error detail, from the window as it is now.
 pub fn failure_detail(op: &WindowOp, code: ErrorCode, now: Option<&WindowInfo>) -> Option<String> {
     match (code, op) {
-        (ErrorCode::VerifyFailed, WindowOp::Close) => Some("the window is still open: the app may be asking whether to save or discard changes, or it does not allow closing; look at the app (read_tree, screenshot), then list_windows. Closing can lose unsaved work, and deskhand does not check for it".into()),
+        (ErrorCode::VerifyFailed, WindowOp::Close) => Some("close was requested but the window is still open, so it is not verified as closed: a prompt may be showing (save or discard changes), or the app does not allow closing; look at the app (read_tree, screenshot), then list_windows. Closing can lose unsaved work, and deskhand does not check for it".into()),
         (ErrorCode::VerifyFailed, op) => Some(match check(op, now?, std::slice::from_ref(now?), std::slice::from_ref(now?)) {
             Verdict::NotYet(m) => format!("{m}: the app may limit the window's size or position (a minimum size, the menu bar, the screen edge)"),
             _ => "the change did not show in the read-back".into(),
@@ -772,6 +786,40 @@ mod tests {
         let m = Mock::new(vec![win("0", "T"), win("1", "U")]);
         let o = apply(&m, "0", None, &WindowOp::Close, idle).unwrap();
         assert!(o.verified && o.summary.starts_with("closed window [0] \"T\""), "{}", o.summary);
+    }
+
+    #[test]
+    fn a_read_back_follows_the_handle_not_the_position_or_the_title() {
+        let (a, b) = (win("0", "Doc").with_handle("h1"), win("1", "Doc").with_handle("h2"));
+        // minimized: the window sinks to the bottom, so the other "Doc" now has id 0
+        let mut a_min = a.clone(); a_min.id = "1".into(); a_min.minimized = true;
+        let mut b_up = b.clone(); b_up.id = "0".into();
+        let after = [b_up.clone(), a_min.clone()];
+        assert_eq!(check(&WindowOp::Minimize, &a, &[a.clone(), b.clone()], &after), Verdict::Done);
+        // the same list read for the other window says it is not minimized
+        assert!(matches!(check(&WindowOp::Minimize, &b, &[a.clone(), b.clone()], &after), Verdict::NotYet(_)));
+        // restore: the window at the old position is a different one that is not minimized, which must not count
+        assert!(matches!(check(&WindowOp::Restore, &a_min, &after, &after), Verdict::NotYet(_)));
+        // a window with that handle that is gone is not found again, whatever else has its title
+        assert!(matches!(check(&WindowOp::Move { x: 1, y: 1 }, &a, &[a.clone(), b.clone()], &[b_up]), Verdict::NotYet(m) if m.contains("could not be found")));
+    }
+
+    #[test]
+    fn a_window_with_a_handle_is_closed_only_when_the_handle_is_gone() {
+        let a = win("0", "Doc").with_handle("h1");
+        let b = win("1", "Doc").with_handle("h2");
+        // still open behind a prompt, with another title and place: not closed
+        let mut prompt = a.clone(); prompt.title = "Do you want to save changes?".into(); prompt.bounds = Some(Bounds::new(130, 130, 800, 600));
+        assert!(matches!(check(&WindowOp::Close, &a, &[a.clone(), b.clone()], &[prompt, b.clone()]), Verdict::NotYet(_)));
+        // gone: closed, even though a look-alike (same title, same place) is still there
+        let twin = win("0", "Doc").with_handle("h2");
+        assert_eq!(check(&WindowOp::Close, &a, &[a.clone(), b.clone()], &[twin]), Verdict::Done);
+        // no handle (macOS, Linux): the old title-and-place count still decides
+        let (x, y) = (win("0", "A"), win("1", "B"));
+        assert_eq!(check(&WindowOp::Close, &x, &[x.clone(), y.clone()], &[win("0", "B")]), Verdict::Done);
+        assert!(matches!(check(&WindowOp::Close, &x, &[x.clone(), y.clone()], &[x.clone(), y]), Verdict::NotYet(_)));
+        // the handle is never sent
+        assert!(!serde_json::to_string(&a).unwrap().contains("h1"));
     }
 
     #[test]
