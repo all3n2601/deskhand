@@ -155,7 +155,8 @@ impl X11 {
     /// (X-Resource `LOCAL_CLIENT_PID`); `None` when the server cannot tell (a remote client, an old server).
     pub fn client_pid(&self, window: u32) -> Result<Option<u32>, ()> {
         let spec = [ClientIdSpec { client: window, mask: ClientIdMask::LOCAL_CLIENT_PID }];
-        match self.conn.res_query_client_ids(&spec).map_err(|_| ())?.reply() {
+        let cookie = match self.conn.res_query_client_ids(&spec) { Ok(c) => c, Err(e) => return unsent_lookup(&e) };
+        match cookie.reply() {
             Ok(r) => Ok(r.ids.iter().find(|i| i.spec.mask == ClientIdMask::LOCAL_CLIENT_PID).and_then(|i| i.value.first().copied())),
             Err(ReplyError::X11Error(_)) => Ok(None),
             Err(_) => Err(()),
@@ -257,6 +258,18 @@ pub(crate) fn children_above(kids: &[u32], top: u32) -> Result<Option<&[u32]>, (
 /// Which process a window belongs to. Where the server has X-Resource, only what it knows of the client that made the window
 /// counts: a window it cannot tell about belongs to no process, whatever it says of itself. Only on a server without
 /// X-Resource is the window's own word taken (`_NET_WM_PID`, which any client can set to any number).
+/// A process lookup that could not be sent: on a server without X-Resource the answer is "not known" (the connection is fine
+/// and is kept); anything else means the connection broke.
+pub(crate) fn unsent_lookup(e: &x11rb::errors::ConnectionError) -> Result<Option<u32>, ()> {
+    match e { x11rb::errors::ConnectionError::UnsupportedExtension => Ok(None), _ => Err(()) }
+}
+
+/// What a failed reply means for a capture: the server refusing a request (a window that went away) is `NotFound`, which keeps
+/// the connection; anything else is a broken connection (`Unavailable`, which drops it).
+fn reply_code(e: ReplyError) -> deskhand_core::ErrorCode {
+    match e { ReplyError::X11Error(_) => deskhand_core::ErrorCode::NotFound, _ => deskhand_core::ErrorCode::Unavailable }
+}
+
 pub(crate) fn owner_pid(xres: bool, known: Option<u32>, claimed: Option<u32>) -> Option<u32> { if xres { known } else { claimed } }
 
 /// The most rectangles a picture is cut by (the windows above it, or one SHAPE region): more is refused rather than processed,
@@ -340,23 +353,25 @@ impl X11 {
     /// What of the screen `window` really shows, as masks for `keep_mask`: the rectangle of the window and of each of its
     /// ancestors up to `top` (a frame smaller than its client, as when it is shaded, cuts it), and the SHAPE bounding region
     /// of any of them that has one (rounded corners and the like, through which a window below would show).
-    fn visible_masks(&self, window: u32, top: u32) -> Result<Vec<Vec<Bounds>>, ()> {
-        let shape = x11rb::connection::RequestConnection::extension_information(&self.conn, x11rb::protocol::shape::X11_EXTENSION_NAME).map_err(|_| ())?.is_some();
+    fn visible_masks(&self, window: u32, top: u32) -> Result<Vec<Vec<Bounds>>, deskhand_core::ErrorCode> {
+        use deskhand_core::ErrorCode;
+        let lost = |_| ErrorCode::Unavailable;
+        let shape = x11rb::connection::RequestConnection::extension_information(&self.conn, x11rb::protocol::shape::X11_EXTENSION_NAME).map_err(lost)?.is_some();
         let mut masks = vec![];
         let mut w = window;
         for _ in 0..32 {
-            let g = self.conn.get_geometry(w).map_err(|_| ())?.reply().map_err(|_| ())?;
-            let t = self.conn.translate_coordinates(w, self.root, 0, 0).map_err(|_| ())?.reply().map_err(|_| ())?;
+            let g = self.conn.get_geometry(w).map_err(lost)?.reply().map_err(reply_code)?;
+            let t = self.conn.translate_coordinates(w, self.root, 0, 0).map_err(lost)?.reply().map_err(reply_code)?;
             let (ox, oy) = (i32::from(t.dst_x), i32::from(t.dst_y));
             masks.push(vec![Bounds::new(ox, oy, i32::from(g.width), i32::from(g.height))]);
-            if shape && self.conn.shape_query_extents(w).map_err(|_| ())?.reply().map_err(|_| ())?.bounding_shaped {
-                let rects = self.conn.shape_get_rectangles(w, SK::BOUNDING).map_err(|_| ())?.reply().map_err(|_| ())?.rectangles;
+            if shape && self.conn.shape_query_extents(w).map_err(lost)?.reply().map_err(reply_code)?.bounding_shaped {
+                let rects = self.conn.shape_get_rectangles(w, SK::BOUNDING).map_err(lost)?.reply().map_err(reply_code)?.rectangles;
                 masks.push(rects.iter().map(|r| Bounds::new(ox + i32::from(r.x), oy + i32::from(r.y), i32::from(r.width), i32::from(r.height))).collect());
             }
             if w == top { return Ok(masks); }
-            w = self.conn.query_tree(w).map_err(|_| ())?.reply().map_err(|_| ())?.parent;
+            w = self.conn.query_tree(w).map_err(lost)?.reply().map_err(reply_code)?.parent;
         }
-        Err(())
+        Err(ErrorCode::NotFound) // `top` is not above it: the tree changed under us
     }
 
     /// The outer rectangles of every mapped window stacked above `top` (a child of the root), override-redirect ones (menus,
@@ -413,7 +428,7 @@ impl X11 {
     /// BGRA rows from the top: `(bounds actually pictured, width, height, pixels)`. It reads the root window, because an X
     /// server without a compositing manager keeps no pixels for the covered part of a window, so the window alone cannot
     /// be read. What lies over it is therefore taken out: every window stacked above `window`'s frame (another app's, a
-    /// menu, a dialog of its own) is painted black where it overlaps, as found before and again after the read. Pixels the
+    /// menu, a dialog of its own) is painted black where it overlaps, as found under the same server grab as the read. Pixels the
     /// window has not painted yet are not detected: they are whatever the screen held there, possibly another app's (see
     /// `XState::capture` for the wait and repaint request that make that unlikely). Nothing is sent to any window and
     /// nothing changes on the screen. `Err(Unsupported)`: a pixel layout this does not read; `Err(NotFound)`: the window is gone or the area
@@ -450,9 +465,14 @@ impl X11 {
         use deskhand_core::ErrorCode;
         // the window must be on the screen (mapped, its frame too) and where the caller saw it, before and after the read: a
         // window that was unmapped, moved or resized would make the rectangle someone else's pixels
+        // A window that is gone is `NotFound` (the connection is fine and kept); one unmapped, moved or resized is `Conflict`.
         let here = || -> Result<(), ErrorCode> {
+            match self.client_area(window).map_err(|_| ErrorCode::Unavailable)? {
+                None => return Err(ErrorCode::NotFound),
+                Some(a) if a != area => return Err(ErrorCode::Conflict),
+                Some(_) => {}
+            }
             if !self.viewable(window).map_err(|_| ErrorCode::Unavailable)? { return Err(ErrorCode::Conflict); }
-            if self.client_area(window).map_err(|_| ErrorCode::Unavailable)? != Some(area) { return Err(ErrorCode::Conflict); }
             Ok(())
         };
         // under a compositing manager a translucent window shows what is below it, which nothing here can take out: refused
@@ -461,13 +481,12 @@ impl X11 {
         here()?;
         let clip = clip_to_screen(area, sw, sh).ok_or(ErrorCode::NotFound)?;
         let top = self.top_level(window).map_err(|_| ErrorCode::Unavailable)?.ok_or(ErrorCode::NotFound)?;
-        let mut above = self.windows_above(top)?.ok_or(ErrorCode::NotFound)?;
+        // The server is grabbed: no other client's request runs until the ungrab, so the stack, the window and its place read
+        // here are the ones the pixels were read with, and one pass over the windows above is enough.
+        let above = self.windows_above(top)?.ok_or(ErrorCode::NotFound)?;
         let (x, y, w, h) = clip;
-        let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(|_| ErrorCode::Unavailable)?;
-        // what came over the window while it was read is taken out too; a window that went away cannot be told apart
-        above.extend(self.windows_above(top)?.ok_or(ErrorCode::NotFound)?);
-        here()?;
-        let masks = self.visible_masks(window, top).map_err(|_| ErrorCode::Unavailable)?;
+        let reply = self.conn.get_image(ImageFormat::Z_PIXMAP, self.root, x, y, w, h, !0).map_err(|_| ErrorCode::Unavailable)?.reply().map_err(reply_code)?;
+        let masks = self.visible_masks(window, top)?;
         Ok(Raw { clip, data: reply.data, above, masks })
     }
 }
@@ -526,6 +545,25 @@ mod tests {
         let many: Vec<u32> = (0..=(MAX_ABOVE as u32 + 1)).collect();
         assert_eq!(children_above(&many, 0), Err(()), "{} above", MAX_ABOVE + 1);
         assert_eq!(children_above(&many, 1).map(|a| a.map(<[u32]>::len)), Ok(Some(MAX_ABOVE)), "exactly the cap is asked about");
+    }
+
+    #[test]
+    fn a_server_without_x_resource_does_not_know_the_owner_and_keeps_the_connection() {
+        use x11rb::errors::ConnectionError;
+        assert_eq!(unsent_lookup(&ConnectionError::UnsupportedExtension), Ok(None), "no X-Resource: not known, connection kept");
+        assert_eq!(unsent_lookup(&ConnectionError::UnknownError), Err(()), "a broken connection is still dropped");
+    }
+
+    #[test]
+    fn a_window_that_went_away_is_not_found_and_a_broken_connection_is_unavailable() {
+        use deskhand_core::ErrorCode;
+        use x11rb::errors::ConnectionError;
+        let bad_window = x11rb::x11_utils::X11Error {
+            error_kind: x11rb::protocol::ErrorKind::Window, error_code: 3, sequence: 0, bad_value: 0x123,
+            minor_opcode: 0, major_opcode: 14, extension_name: None, request_name: Some("GetGeometry"),
+        };
+        assert_eq!(reply_code(ReplyError::X11Error(bad_window)), ErrorCode::NotFound, "BadWindow: gone, connection kept");
+        assert_eq!(reply_code(ReplyError::ConnectionError(ConnectionError::UnknownError)), ErrorCode::Unavailable);
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //! sets `_NET_WM_CM_Sn` the read is refused (translucency). Limit: pixels the window has not painted yet (just after it was
 //! mapped, or after a window over it went away) are whatever was on the screen before, possibly another app's; the bus waits
 //! for a new window and asks for a repaint first (`XState::capture`), which makes that unlikely, not impossible. Nothing is
-//! sent to the window but that repaint request (`ClearArea` with exposures): no key, no pointer, no raise. On X11 a pixel is a point, so `scale` is 1 unless the picture was shrunk to `max_side`.
+//! sent to the window but that repaint request (`ClearArea` with exposures; a window with a background of its own, such as xterm
+//! or Tk, visibly clears and redraws): no key, no pointer, no raise. On X11 a pixel is a point, so `scale` is 1 unless the picture was shrunk to `max_side`.
 //!
 //! Wayland has no such read (a client cannot see other clients' pixels without asking the person through a portal), so
 //! both tools say `unsupported` there, with the reason.
@@ -103,6 +104,7 @@ impl<B: A11y + 'static> WindowPicture for AppWindow<B> {
             Ok((_, p)) => Shot::new(rect(&p.bounds), p.width, p.height, p.bgra).map_err(Failure::from),
             Err(ErrorCode::Unsupported) if self.0.a11y.session() != Session::X11 => Err(Failure::new(ErrorCode::Unsupported, WAYLAND_NO_PICTURE)),
             Err(ErrorCode::Unavailable) => Err(Failure::new(ErrorCode::Unavailable, "the app has no window on the screen to take a picture of (minimized, or not mapped yet)")),
+            Err(ErrorCode::NotFound) => Err(Failure::new(ErrorCode::NotFound, "the window went away while its picture was taken; read the app again")),
             Err(ErrorCode::Conflict) => Err(Failure::new(ErrorCode::Conflict, "the window moved or changed size while its picture was taken; try again")),
             // the X11 refusals say why (a compositing manager, the pixel layout, too many windows above or rectangles)
             Err(ErrorCode::Unsupported) => Err(self.0.a11y.capture_detail().map_or(ErrorCode::Unsupported.into(), |d| Failure::new(ErrorCode::Unsupported, d))),

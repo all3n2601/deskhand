@@ -203,7 +203,7 @@ def main():
     check("the picture after the change is different", png3 is not None and h3 != h2)
     check("and the same size", png3 is not None and png_size(png3) == size)
 
-    # ---- a window the policy does not allow is never in the picture ----
+    # ---- a window the policy does not allow is refused, and painted out when stacked above ----
     err, out, _ = mcp.call("screenshot", app=OTHER)
     check("a screenshot of the app the policy does not allow is refused", err and "policy_blocked" in out, out[:200])
     if other_win and size:
