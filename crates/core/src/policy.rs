@@ -1,9 +1,15 @@
+use crate::caps::{Cap, CapRules, CapSet, CapSource, CapVerdict, Decision};
+use crate::shown;
+
 /// App-level policy. Fails closed: a broken policy blocks everything, a deny
 /// entry always wins, and a present allow-list blocks everything not on it.
 /// A third decision, `ask`, sits between the two: what an `ask` rule matches is held for a person's
 /// approval (see `approvals`). Deny beats ask, ask beats allow; an `ask` never grants what an allow-list
 /// or a deny entry refuses. (Site rules for the browser live in `deskhand-browser`; the `ask` rules for
 /// sites are here, because the engine is what holds an action back.)
+///
+/// Policy v2 (R4.1) adds the capability matrix (`caps`): read, act, input, foreground, screenshot, clipboard and files,
+/// each allow / ask / deny globally and per app, under the same order (deny beats ask beats allow).
 #[derive(Debug, Clone)]
 pub struct Policy {
     rules: Option<Rules>,
@@ -14,7 +20,11 @@ struct Rules {
     allow: Option<Vec<String>>,
     deny: Vec<String>,
     ask: AskRules,
+    caps: CapRules,
 }
+
+/// The newest policy file version this build reads. A file without `version` is version 1.
+pub const POLICY_VERSION: u32 = 2;
 
 /// The kinds of action an `ask` rule can name: the tool that makes them, so a person writes what they see in
 /// the tool list. A press is `press`, a pointer click `click_at`, a menu choice `menu_action`.
@@ -104,6 +114,7 @@ impl AskRules {
         if self.apps.iter().any(|e| e.trim().is_empty() || e.chars().any(char::is_control)) {
             return Err("an app to ask about is empty or has a control character in it".into());
         }
+        if let Some(why) = self.apps.iter().find_map(|e| crate::apps::unmatchable_instance(e)) { return Err(format!("an app to ask about: {why}")); }
         // a site entry that could never equal a host is an error, not a rule about nothing
         self.sites = std::mem::take(&mut self.sites).iter().map(|e| crate::sites::normalize_site_entry(e)).collect::<Result<_, _>>()?;
         Ok(self)
@@ -122,11 +133,17 @@ impl AskRules {
 /// and a caller that gets an error must refuse to start (fail closed), never fall back to "no rules".
 ///
 /// ```json
-/// { "allow": ["TextEdit", "Mail"], "deny": ["Terminal"],
+/// { "version": 2, "allow": ["TextEdit", "Mail"], "deny": ["Terminal"],
 ///   "ask": { "apps": ["Mail"], "sites": ["bank.example"], "actions": ["type_text"], "risky": true },
-///   "foreground": "ask" }
+///   "foreground": "ask",
+///   "capabilities": { "screenshot": "ask", "clipboard": "deny",
+///                     "apps": { "Mail": { "input": "deny" }, "TextEdit": { "screenshot": "allow" } } } }
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Version 1 (no `version`, or `"version": 1`) is everything but `capabilities`, and means exactly what it always meant.
+/// `capabilities` needs `"version": 2`: a file that uses it says so, and an older build (which does not know the key)
+/// refuses it rather than ignoring it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyFile {
     pub allow: Option<Vec<String>>,
     pub deny: Vec<String>,
@@ -135,6 +152,14 @@ pub struct PolicyFile {
     pub risky_ask: bool,
     /// `foreground`: `block`, `ask` or `allow` (see `ForegroundRule`); absent = not set by the file.
     pub foreground: Option<ForegroundRule>,
+    /// `version`: 1 (also when absent) or 2.
+    pub version: u32,
+    /// `capabilities` (version 2): the capability matrix.
+    pub caps: CapRules,
+}
+
+impl Default for PolicyFile {
+    fn default() -> Self { Self { allow: None, deny: vec![], ask: AskRules::default(), risky_ask: false, foreground: None, version: 1, caps: CapRules::default() } }
 }
 
 #[derive(serde::Deserialize)]
@@ -145,6 +170,64 @@ struct FileShape {
     #[serde(default)] deny: Vec<String>,
     #[serde(default)] ask: Option<FileAsk>,
     #[serde(default)] foreground: Option<ForegroundRule>,
+    #[serde(default)] capabilities: Option<FileCaps>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCapSet {
+    #[serde(default)] read: Option<Decision>,
+    #[serde(default)] act: Option<Decision>,
+    #[serde(default)] input: Option<Decision>,
+    #[serde(default)] foreground: Option<Decision>,
+    #[serde(default)] screenshot: Option<Decision>,
+    #[serde(default)] clipboard: Option<Decision>,
+    #[serde(default)] files: Option<Decision>,
+}
+
+impl FileCapSet {
+    fn set(&self) -> CapSet {
+        let mut s = CapSet::default();
+        for (c, d) in [(Cap::Read, self.read), (Cap::Act, self.act), (Cap::Input, self.input), (Cap::Foreground, self.foreground), (Cap::Screenshot, self.screenshot), (Cap::Clipboard, self.clipboard), (Cap::Files, self.files)] { s.set(c, d); }
+        s
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCaps {
+    #[serde(default)] read: Option<Decision>,
+    #[serde(default)] act: Option<Decision>,
+    #[serde(default)] input: Option<Decision>,
+    #[serde(default)] foreground: Option<Decision>,
+    #[serde(default)] screenshot: Option<Decision>,
+    #[serde(default)] clipboard: Option<Decision>,
+    #[serde(default)] files: Option<Decision>,
+    #[serde(default)] apps: AppCaps,
+}
+
+/// `capabilities.apps`: an object of app name to capability set, kept in order. A name given twice is refused (a map would
+/// keep the last and hide the first).
+#[derive(Default)]
+struct AppCaps(Vec<(String, CapSet)>);
+
+impl<'de> serde::Deserialize<'de> for AppCaps {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = AppCaps;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("an object of app name to capabilities") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<AppCaps, A::Error> {
+                let mut out: Vec<(String, CapSet)> = vec![];
+                while let Some((k, v)) = m.next_entry::<String, FileCapSet>()? {
+                    if out.iter().any(|(n, _)| *n == k) { return Err(serde::de::Error::custom(format!("duplicate app {k:?} in capabilities.apps"))); }
+                    out.push((k, v.set()));
+                }
+                Ok(AppCaps(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -168,16 +251,34 @@ impl PolicyFile {
         // and hide the first); a list `[]` also parses as a struct, so the first character is checked
         if !text.trim_start().starts_with('{') { return Err("not a valid policy file: it must be one JSON object".into()); }
         let f: FileShape = serde_json::from_str(text).map_err(|e| format!("not a valid policy file: {e}"))?;
-        if f.version.is_some_and(|v| v != 1) { return Err(format!("policy file version {} is not understood (this build reads version 1)", f.version.unwrap_or(0))); }
+        let version = f.version.unwrap_or(1);
+        if !(1..=POLICY_VERSION).contains(&version) { return Err(format!("policy file version {version} is not understood (this build reads versions 1 and {POLICY_VERSION})")); }
+        if f.capabilities.is_some() && version < 2 { return Err("capabilities needs \"version\": 2 (a version 1 file has no capabilities; see docs/policy.md for the migration note)".into()); }
         let clean = |what: &str, v: &[String]| -> Result<(), String> {
             if v.iter().any(|e| e.trim().is_empty() || e.chars().any(char::is_control)) { return Err(format!("{what} has an empty entry or a control character in one")); }
+            crate::apps::check_app_entries(what, v)?;
             Ok(())
         };
         if let Some(a) = &f.allow { clean("allow", a)?; }
         clean("deny", &f.deny)?;
         let ask = f.ask.unwrap_or(FileAsk { apps: vec![], sites: vec![], actions: vec![], risky: false });
         let rules = AskRules { apps: ask.apps, sites: ask.sites, actions: ask.actions }.validated().map_err(|e| format!("ask: {e}"))?;
-        Ok(Self { allow: f.allow, deny: f.deny, ask: rules, risky_ask: ask.risky, foreground: f.foreground })
+        // a list `[]` also parses as a struct: the capability tables must be objects, as written
+        if f.capabilities.is_some() {
+            let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("not a valid policy file: {e}"))?;
+            let c = &v["capabilities"];
+            if !c.is_object() || c.get("apps").is_some_and(|a| !a.as_object().is_some_and(|m| m.values().all(serde_json::Value::is_object))) {
+                return Err("not a valid policy file: capabilities, capabilities.apps and each app in it must be JSON objects".into());
+            }
+        }
+        let caps = match f.capabilities {
+            None => CapRules::default(),
+            Some(c) => {
+                let global = FileCapSet { read: c.read, act: c.act, input: c.input, foreground: c.foreground, screenshot: c.screenshot, clipboard: c.clipboard, files: c.files }.set();
+                CapRules { global, apps: c.apps.0 }.validated()?
+            }
+        };
+        Ok(Self { allow: f.allow, deny: f.deny, ask: rules, risky_ask: ask.risky, foreground: f.foreground, version, caps })
     }
 }
 
@@ -192,7 +293,64 @@ impl Policy {
     pub fn allow_only(allow: Vec<String>) -> Self { Self::new(Some(allow), vec![]) }
 
     pub fn new(allow: Option<Vec<String>>, deny: Vec<String>) -> Self {
-        Self { rules: Some(Rules { allow, deny, ask: AskRules::default() }) }
+        Self { rules: Some(Rules { allow, deny, ask: AskRules::default(), caps: CapRules::default() }) }
+    }
+
+    /// The same policy with this capability matrix (a broken policy stays broken: it denies every capability).
+    pub fn with_capabilities(mut self, caps: CapRules) -> Self {
+        if let Some(r) = &mut self.rules { r.caps = caps; }
+        self
+    }
+
+    /// Whether any per-app capability entry exists (a request whose app is not known cannot be judged against one).
+    pub fn has_app_capabilities(&self) -> bool { self.rules.as_ref().is_some_and(|r| r.caps.apps.iter().any(|(_, s)| !s.is_empty())) }
+
+    /// Whether a per-app entry sets one of `caps` (then a request whose app is not known yet cannot be judged on the global value).
+    pub fn has_app_entry_for(&self, caps: &[Cap]) -> bool { self.rules.as_ref().is_some_and(|r| r.caps.apps.iter().any(|(_, s)| caps.iter().any(|c| s.get(*c).is_some()))) }
+
+    /// Whether this policy is broken (it blocks everything).
+    pub fn is_broken(&self) -> bool { self.rules.is_none() }
+
+    /// The capability rules (none for a broken policy: it denies every capability).
+    pub fn capability_rules(&self) -> Option<&CapRules> { self.rules.as_ref().map(|r| &r.caps) }
+
+    /// Whether any capability rule exists (none: every capability is allowed, as in v1, and nothing needs looking up).
+    pub fn has_capabilities(&self) -> bool { self.rules.as_ref().is_none_or(|r| !r.caps.is_empty()) }
+
+    /// One capability of an app known by these names (see `caps` for how names are matched). Only the capability rules: the
+    /// app rules are `allows_names`, and the caller asks both.
+    pub fn capability(&self, cap: Cap, deny_names: &[&str], allow_names: &[&str]) -> CapVerdict {
+        match &self.rules {
+            None => CapVerdict { cap, decision: Decision::Deny, source: CapSource::Broken },
+            Some(r) => r.caps.decide(cap, deny_names, allow_names),
+        }
+    }
+
+    /// What the app rules and the capability rules say about one capability of an app known by these names, in words (`names`
+    /// and `allow_names` as for `allows_names`). Only the words: the decision is `Engine::explain`'s, made with the same functions
+    /// the engine judges every call with, so the two cannot drift apart.
+    pub fn describe(&self, cap: Cap, names: &[&str], allow_names: &[&str]) -> Vec<String> {
+        let mut steps = vec![];
+        let Some(r) = &self.rules else {
+            steps.push("the policy is broken (not loaded, or not valid): everything is denied".to_string());
+            return steps;
+        };
+        if names.is_empty() {
+            steps.push("app rules: this capability belongs to no app (only the global capability value applies)".into());
+        } else if let Some(e) = r.deny.iter().find(|a| names.iter().any(|n| folded(a) == folded(n))) {
+            steps.push(format!("app rules: deny entry {} matches: deny", shown(e)));
+        } else if let Some(e) = self.deny_for_an_instance_of(names).filter(|_| crate::split_instance(names[0]).1.is_none()) {
+            steps.push(format!("app rules: deny entry {} is for one instance and the bare name could reach it: deny", shown(e)));
+        } else if let Some(list) = &r.allow {
+            match allow_names.iter().find(|n| list.iter().any(|a| a == *n)) {
+                Some(n) => steps.push(format!("app rules: on the allow-list (as {})", shown(n))),
+                None => steps.push("app rules: an allow-list is set and the app is not on it (allowing is exact): deny".into()),
+            }
+        } else {
+            steps.push("app rules: no allow-list, no deny entry matches".into());
+        }
+        steps.push(format!("capability: {}", r.caps.decide(cap, names, allow_names).rule()));
+        steps
     }
 
     /// The same policy with these `ask` rules (a broken policy stays broken: it blocks everything).
@@ -208,8 +366,8 @@ impl Policy {
     /// The `ask` rules (none for a broken policy: it denies everything, there is nothing to ask).
     pub fn ask_rules(&self) -> Option<&AskRules> { self.rules.as_ref().map(|r| &r.ask) }
 
-    /// Whether any `ask` rule exists.
-    pub fn has_ask(&self) -> bool { self.rules.as_ref().is_some_and(|r| !r.ask.is_empty()) }
+    /// Whether any `ask` rule exists (an `ask` in the capability matrix counts).
+    pub fn has_ask(&self) -> bool { self.rules.as_ref().is_some_and(|r| !r.ask.is_empty() || r.caps.has_ask()) }
 
     /// The `ask` entry for an app that goes by these names, if one matches. Generous like a deny: the entry is
     /// compared, folded, with every name given. Only meaningful for an app `allows_names` lets through (deny
@@ -282,8 +440,12 @@ impl Policy {
     }
 }
 
+/// Every step of one decision (see `Engine::explain`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explanation { pub cap: Cap, pub decision: Decision, pub steps: Vec<String> }
+
 /// Whether `rule` is written for one instance (`Name#pid`) of the app `name` goes by, and `name` is bare (no `#pid` of its own).
-fn instance_rule_for_bare(rule: &str, name: &str) -> bool {
+pub(crate) fn instance_rule_for_bare(rule: &str, name: &str) -> bool {
     let (base, pid) = crate::split_instance(rule);
     pid.is_some() && crate::split_instance(name).1.is_none() && folded(base) == folded(name)
 }
@@ -452,7 +614,7 @@ mod tests {
         for bad in [
             "", "[]", "null", "not json", r#"{"deny":"Mail"}"#, r#"{"allow":[1]}"#, r#"{"alow":["Mail"]}"#, r#"{"ask":["Mail"]}"#,
             r#"{"ask":{"app":["Mail"]}}"#, r#"{"ask":{"apps":"Mail"}}"#, r#"{"ask":{"actions":["type_txt"]}}"#, r#"{"ask":{"risky":"yes"}}"#,
-            r#"{"version":2}"#, r#"{"deny":[""]}"#, r#"{"allow":["Mail\n"]}"#, r#"{"ask":{"apps":["  "]}}"#, r#"{"ask":{"sites":[""]}}"#,
+            r#"{"version":3}"#, r#"{"version":0}"#, r#"{"deny":[""]}"#, r#"{"allow":["Mail\n"]}"#, r#"{"ask":{"apps":["  "]}}"#, r#"{"ask":{"sites":[""]}}"#,
             r#"{"deny":["Mail"],"deny":["x"],"extra":1}"#,
         ] {
             assert!(PolicyFile::parse(bad).is_err(), "{bad:?} must not load");
@@ -513,7 +675,74 @@ mod tests {
     }
 
     #[test]
+    fn a_version_2_file_reads_the_capability_matrix_and_a_version_1_file_means_what_it_did() {
+        let f = PolicyFile::parse(r#"{"version":2,"deny":["Terminal"],"capabilities":{"screenshot":"ask","clipboard":"deny","read":"allow",
+            "apps":{"Mail":{"input":"deny","screenshot":"deny"},"TextEdit":{"files":"allow"}}}}"#).unwrap();
+        assert_eq!(f.version, 2);
+        assert_eq!((f.caps.global.get(Cap::Screenshot), f.caps.global.get(Cap::Clipboard), f.caps.global.get(Cap::Read), f.caps.global.get(Cap::Act)), (Some(Decision::Ask), Some(Decision::Deny), Some(Decision::Allow), None));
+        assert_eq!(f.caps.apps.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Mail", "TextEdit"], "in the file's order");
+        assert_eq!(f.caps.apps[0].1.get(Cap::Input), Some(Decision::Deny));
+        // v1, with and without the field: no capabilities, and the same rules as before
+        for v1 in [r#"{"deny":["Mail"]}"#, r#"{"version":1,"deny":["Mail"]}"#] {
+            let f = PolicyFile::parse(v1).unwrap();
+            assert_eq!((f.version, f.caps.is_empty(), f.deny.clone()), (1, true, s(&["Mail"])));
+        }
+        assert!(PolicyFile::parse(r#"{"version":2}"#).unwrap().caps.is_empty(), "a v2 file without capabilities is a v1 policy");
+        for bad in [
+            r#"{"capabilities":{"screenshot":"deny"}}"#, r#"{"version":1,"capabilities":{}}"#, // capabilities needs version 2
+            r#"{"version":2,"capabilities":{"screenshots":"deny"}}"#, r#"{"version":2,"capabilities":{"screenshot":"no"}}"#,
+            r#"{"version":2,"capabilities":{"screenshot":"Deny"}}"#, r#"{"version":2,"capabilities":{"read":"ask"}}"#,
+            r#"{"version":2,"capabilities":{"apps":{"Mail":{"read":"ask"}}}}"#, r#"{"version":2,"capabilities":{"apps":{"Mail":{"typing":"deny"}}}}"#,
+            r#"{"version":2,"capabilities":{"apps":{"Mail":{"input":"deny"},"Mail":{"input":"allow"}}}}"#,
+            r#"{"version":2,"capabilities":{"apps":{"":{"input":"deny"}}}}"#, r#"{"version":2,"capabilities":{"apps":["Mail"]}}"#,
+            r#"{"version":2,"capabilities":{"input":"deny","input":"allow"}}"#, r#"{"version":2,"capabilities":{"apps":{"Mail":{"act":"deny","act":"allow"}}}}"#,
+            r#"{"version":2,"capabilities":{"apps":{"TextEdit":{"clipboard":"allow"}}}}"#, // the clipboard belongs to no app
+            r#"{"version":2,"capabilities":[]}"#, r#"{"version":2,"capabilities":{"apps":{"Mail":[]}}}"#,
+        ] {
+            assert!(PolicyFile::parse(bad).is_err(), "{bad} must not load");
+        }
+    }
+
+    fn caps_policy(file: &str) -> Policy {
+        let f = PolicyFile::parse(file).unwrap();
+        Policy::new(f.allow, f.deny).with_ask(f.ask).with_capabilities(f.caps)
+    }
+
+    #[test]
+    fn a_capability_ask_counts_as_an_ask_and_a_broken_policy_denies_every_capability() {
+        let p = caps_policy(r#"{"version":2,"capabilities":{"screenshot":"ask"}}"#);
+        assert!(p.has_ask() && p.has_capabilities());
+        assert!(!caps_policy(r#"{"version":2,"capabilities":{"screenshot":"deny"}}"#).has_ask());
+        assert!(!Policy::deny(vec![]).has_capabilities(), "no rules: nothing to look up");
+        assert!(Policy::broken().has_capabilities());
+        for c in crate::caps::CAPS { assert_eq!(Policy::broken().capability(c, &["A"], &["A"]).decision, Decision::Deny, "{c}"); }
+        assert!(!Policy::broken().with_capabilities(CapRules { global: CapSet::default().with(Cap::Read, Decision::Allow), apps: vec![] }).allows("A"), "a broken policy stays broken");
+    }
+
+    #[test]
     fn empty_allow_list_blocks_all() {
         assert!(!Policy::allow_only(vec![]).allows("Notes"));
+    }
+
+    #[test]
+    fn an_instance_with_a_leading_zero_in_its_pid_is_refused_not_a_rule_about_nothing() {
+        // mutation check: drop `unmatchable_instance` from the file's lists, ask.apps or capabilities.apps and that case loads
+        for body in [r#"{"deny":["App#0412"]}"#, r#"{"allow":["App#0412"]}"#, r#"{"ask":{"apps":["App#0412"]}}"#,
+                     r#"{"version":2,"capabilities":{"apps":{"App#0412":{"input":"deny"}}}}"#, r#"{"deny":["App#0"]}"#] {
+            let e = PolicyFile::parse(body).unwrap_err();
+            assert!(e.contains("leading zero"), "{body}: {e}");
+        }
+        for body in [r#"{"deny":["App#4294967296"]}"#, r#"{"allow":["App#４１２"]}"#, r#"{"deny":["App#4１2"]}"#, r#"{"deny":["App#๔๑๒"]}"#, r#"{"ask":{"apps":["App#99999999999"]}}"#] {
+            let e = PolicyFile::parse(body).unwrap_err();
+            assert!(e.contains("matches no app"), "{body}: {e}");
+        }
+        // the flags are held to the same (mutation check: drop the check from `PolicyFlags::with_file`)
+        for flags in [crate::PolicyFlags { deny: vec!["App#0412".into()], ..Default::default() }, crate::PolicyFlags { allow: Some(vec!["App#４１２".into()]), ..Default::default() }] {
+            assert!(flags.with_file(None).unwrap_err().contains("matches no app"), "{flags:?}");
+        }
+        assert!(PolicyFile::parse(r#"{"deny":["App#0412"]}"#).unwrap_err().contains("App#412"), "says how to write it");
+        for body in [r#"{"deny":["Album #Ⅱ"]}"#, r#"{"allow":["Mix #½"]}"#, r#"{"ask":{"apps":["Level #²"]}}"#, r#"{"deny":["App#412"]}"#, r#"{"deny":["App#4294967295"]}"#, r#"{"allow":["C#"]}"#, r#"{"ask":{"apps":["Notes#7"]}}"#, r#"{"deny":["Build #0 tool"]}"#] {
+            assert!(PolicyFile::parse(body).is_ok(), "{body}");
+        }
     }
 }

@@ -28,10 +28,17 @@ fn engine_without_sign<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> En
         .with_shadow(cli.shadow.clone())
         // ---- r4.5 secrets: the keychain is the source only when no file was given, and only on macOS
         .with_secrets(deskhand_core::Secrets::configured(cli.secrets_file.as_deref(), cli.secret_binds.clone(), cfg!(target_os = "macos")))
+        .with_policy_note(cli.policy_note()) // R4.1: what `doctor` says about the policy file
+        .with_protected_files(cli.policy_file.as_deref()) // R4.1: the agent may not open the file its rules come from
+}
+
+/// The engine `deskhand policy explain` asks: the same policy, clipboard, risky and foreground settings as `mcp` and `daemon`.
+pub fn engine_for_explain<P: deskhand_core::Platform>(platform: P, cli: &Cli) -> Engine<P> {
+    Engine::new(platform, policy_for(cli)).with_clipboard(cli.clipboard).with_risky(cli.risky).with_foreground(cli.foreground)
 }
 
 pub fn policy_for(cli: &Cli) -> Policy {
-    Policy::new(cli.allow.clone(), cli.deny.clone()).with_ask(cli.ask.clone())
+    Policy::new(cli.allow.clone(), cli.deny.clone()).with_ask(cli.ask.clone()).with_capabilities(cli.capabilities.clone())
 }
 
 /// A failed write (e.g. closed pipe) has no better code than "cannot do that".
@@ -45,7 +52,7 @@ pub fn run<A: Api>(
     err: &mut dyn Write,
 ) -> Result<(), ErrorCode> {
     match &cli.command {
-        Command::Daemon | Command::Audit | Command::Top | Command::Eval | Command::Leaderboard(_) | Command::Mcp | Command::Plugin { .. } | Command::Browser { .. } | Command::Replay { .. } | Command::Recipe(_) | Command::Schedule(_) | Command::Trigger(_) | Command::Scheduler | Command::Record | Command::View { .. } | Command::Watch { .. } | Command::Approvals { .. } | Command::Leases { .. } => return Err(ErrorCode::InvalidInput), // handled in main
+        Command::Daemon | Command::Audit | Command::Top | Command::Eval | Command::Leaderboard(_) | Command::Mcp | Command::Plugin { .. } | Command::Browser { .. } | Command::Replay { .. } | Command::Recipe(_) | Command::Schedule(_) | Command::Trigger(_) | Command::Scheduler | Command::Record | Command::View { .. } | Command::Watch { .. } | Command::Approvals { .. } | Command::Leases { .. } | Command::Policy { .. } => return Err(ErrorCode::InvalidInput), // handled in main
         Command::Help => {
             writeln!(out, "{}", crate::args::USAGE).map_err(io_err)?;
         }

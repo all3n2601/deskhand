@@ -107,9 +107,48 @@ impl AppInfo {
 /// the last `#` is a plain decimal pid (digits, not 0, fits a `u32`) and a name is left; anything else is a name as it
 /// stands (`C#` is an app). The pid is a selector, never trusted: the platform checks the process it names really runs an
 /// app of that name.
+/// Why a policy entry written as an instance (`Name#pid`) can never match one, if it cannot: its pid has a leading zero (`App#0412`,
+/// `App#0`), is too large for a pid, or is written in digits other than 0-9 (`App#４１２`). `split_instance` reads no such pid,
+/// so the entry would quietly be a rule about nothing.
+pub fn unmatchable_instance(entry: &str) -> Option<String> {
+    let (name, pid) = entry.rsplit_once('#')?;
+    if name.is_empty() || pid.is_empty() { return None; }
+    if pid.bytes().all(|b| b.is_ascii_digit()) {
+        if pid.starts_with('0') {
+            let fixed = pid.trim_start_matches('0');
+            let hint = if fixed.is_empty() { "pid 0 is no process".to_string() } else { format!("write {name}#{fixed}") };
+            return Some(format!("{entry:?} names an instance with a leading zero in its pid, which matches no app: {hint}"));
+        }
+        if pid.parse::<u32>().is_err() { return Some(format!("{entry:?} names an instance whose pid is too large to be one, which matches no app")); }
+        return None;
+    }
+    // digits of another script (`App#４１２`) read as a pid to a person and as nothing to split_instance
+    (pid.chars().all(|c| c.is_ascii_digit() || is_decimal_digit_of_another_script(c)) && pid.chars().any(is_decimal_digit_of_another_script)).then(|| format!("{entry:?} names an instance with a pid not written in ASCII digits, which matches no app: write the pid as 0-9"))
+}
+
+/// A decimal digit (Unicode category Nd) written in another script than 0-9, for the scripts in common use: fullwidth,
+/// Arabic-Indic and Extended Arabic-Indic, the Indic scripts, Thai, Lao, Tibetan, Myanmar, Khmer, Mongolian, and the mathematical
+/// digits. Read as a digit by a person. Not `char::is_numeric`, which takes `Ⅱ`, `½` and `²` too: `Album #Ⅱ` is a name. (Not every
+/// Nd block is listed; one that is not stays a plain name, as `split_instance` reads it.)
+fn is_decimal_digit_of_another_script(c: char) -> bool {
+    matches!(c as u32,
+        0xFF10..=0xFF19 | 0x0660..=0x0669 | 0x06F0..=0x06F9 | 0x07C0..=0x07C9 | 0x0966..=0x096F | 0x09E6..=0x09EF | 0x0A66..=0x0A6F
+        | 0x0AE6..=0x0AEF | 0x0B66..=0x0B6F | 0x0BE6..=0x0BEF | 0x0C66..=0x0C6F | 0x0CE6..=0x0CEF | 0x0D66..=0x0D6F | 0x0DE6..=0x0DEF
+        | 0x0E50..=0x0E59 | 0x0ED0..=0x0ED9 | 0x0F20..=0x0F29 | 0x1040..=0x1049 | 0x1090..=0x1099 | 0x17E0..=0x17E9 | 0x1810..=0x1819
+        | 0x1946..=0x194F | 0x19D0..=0x19D9 | 0x1B50..=0x1B59 | 0x1BB0..=0x1BB9 | 0x1C40..=0x1C49 | 0x1C50..=0x1C59 | 0xA620..=0xA629
+        | 0xA8D0..=0xA8D9 | 0xA900..=0xA909 | 0xA9D0..=0xA9D9 | 0xAA50..=0xAA59 | 0xABF0..=0xABF9 | 0x1D7CE..=0x1D7FF)
+}
+
+/// `Err` names the first entry of an app list (`what`: `--deny`, `allow` ...) that is written as an instance and can never match one.
+pub fn check_app_entries(what: &str, entries: &[String]) -> Result<(), String> {
+    match entries.iter().find_map(|e| unmatchable_instance(e)) { Some(why) => Err(format!("{what}: {why}")), None => Ok(()) }
+}
+
 pub fn split_instance(app: &str) -> (&str, Option<u32>) {
     let Some((name, pid)) = app.rsplit_once('#') else { return (app, None) };
-    if name.is_empty() || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+    // one spelling per instance: `A#0412` is not `A#412` (a rule written for one would not hold the other), so a pid with a
+    // leading zero is no pid
+    if name.is_empty() || pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid.starts_with('0') {
         return (app, None);
     }
     match pid.parse::<u32>() {
@@ -353,6 +392,7 @@ mod tests {
         assert_eq!(split_instance("a#b#12"), ("a#b", Some(12)));
         assert_eq!(split_instance("#12"), ("#12", None), "no name to select an instance of");
         assert_eq!(split_instance("A#0"), ("A#0", None), "pid 0 is no process");
+        assert_eq!(split_instance("A#0412"), ("A#0412", None), "one spelling per pid: a deny of A#412 must not be dodged as A#0412");
         assert_eq!(split_instance("A#-3"), ("A#-3", None));
         assert_eq!(split_instance("A#+3"), ("A#+3", None));
         assert_eq!(split_instance("A#99999999999"), ("A#99999999999", None), "does not fit a pid");

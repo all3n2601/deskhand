@@ -997,3 +997,15 @@ fn the_gates_own_reads_do_not_taint_but_a_refusal_that_quotes_a_label_does() {
     assert_eq!((e.metrics.taint_reads, e.metrics.taint_sessions), (1, 1));
     assert_eq!(e.act("Terminal", &type_text("x")).unwrap_err(), ErrorCode::Tainted);
 }
+
+
+#[test]
+fn a_tainted_session_gets_the_same_answer_for_a_missing_path_as_for_an_existing_one() {
+    // mutation check: answer not_found before the taint gate and the missing path says not_found where the existing one is held
+    let here = std::env::current_dir().unwrap().join("Cargo.toml").display().to_string();
+    let missing = std::env::current_dir().unwrap().join("no-such-file-deskhand-r41-taint.txt").display().to_string();
+    let answer = |r: &str| tainted(TaintMode::Enforce).capability(&Capability::OpenResource { resource: r.into(), app: Some("TextEdit".into()), activate: false }).err();
+    let there = answer(&here);
+    assert!(there.is_some() && there != Some(ErrorCode::NotFound), "{there:?}");
+    assert_eq!(answer(&missing), there);
+}

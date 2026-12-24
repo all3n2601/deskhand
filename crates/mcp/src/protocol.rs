@@ -121,7 +121,13 @@ fn handle_value<B: Backend>(b: &mut B, line: &str) -> Option<Value> {
 /// its newline, then serving goes on: MCP messages hold no raw newline, so the next line is a new message
 /// and the agent keeps its tools. Only a line that never ends (over `MAX_DISCARD`) stops the loop, with an
 /// `InvalidData` I/O error. Nothing after the cap is ever parsed as a message.
-pub fn serve_stdio<B: Backend>(b: &mut B, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+pub fn serve_stdio<B: Backend>(b: &mut B, input: impl BufRead, output: impl Write) -> std::io::Result<()> {
+    serve_stdio_with(b, input, output, |_| {})
+}
+
+/// `serve_stdio`, with `before` called ahead of every request: an in-process server reloads its policy file there (R4.1), so a
+/// change is in force for the very next call. The same bounded reader: `before` runs only for a line that is a request.
+pub fn serve_stdio_with<B: Backend>(b: &mut B, mut input: impl BufRead, mut output: impl Write, mut before: impl FnMut(&mut B)) -> std::io::Result<()> {
     loop {
         let buf = match read_bounded_line(&mut input, MAX_LINE) {
             Ok(Some(l)) => l,
@@ -145,6 +151,7 @@ pub fn serve_stdio<B: Backend>(b: &mut B, mut input: impl BufRead, mut output: i
             }
         };
         if line.trim().is_empty() { continue; }
+        before(b);
         if let Some(reply) = handle(b, line) {
             writeln!(output, "{reply}")?;
             output.flush()?;

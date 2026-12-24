@@ -45,7 +45,8 @@ fn what_is_refused_never_reaches_the_system_and_the_model_is_told_what_to_do() {
     for (args, word) in [
         (json!({"resource": "javascript:alert(1)"}), "invalid_input"),
         (json!({"resource": "relative/path"}), "absolute"),
-        (json!({"resource": "/no/such/file/at/all"}), "not_found"),
+        // a file that is not there is judged as one that is (R4.1): the default app is not known, so refused alike
+        (json!({"resource": "/no/such/file/at/all"}), "name the app"),
         (json!({"resource": "https://a.test/"}), "name the app"), // the policy lists apps and the default one cannot be named
         (json!({"resource": "https://a.test/", "app": "Mail"}), "policy_blocked"),
         (json!({}), "invalid_input"),
@@ -55,6 +56,14 @@ fn what_is_refused_never_reaches_the_system_and_the_model_is_told_what_to_do() {
         assert!(err && text.contains(word), "{args}: {text}");
     }
     assert!(seen.borrow().is_empty(), "{:?}", seen.borrow());
+}
+
+#[test]
+fn a_file_that_is_not_there_is_not_found_once_every_rule_has_let_it_through() {
+    let (mut b, seen) = rig(Policy::deny(vec![]), None, None);
+    let (err, text) = call(&mut b, "open_resource", json!({"resource": "/no/such/file/at/all"}));
+    assert!(err && text.contains("not_found"), "{text}");
+    assert!(seen.borrow().is_empty(), "nothing reaches the system for it");
 }
 
 #[test]

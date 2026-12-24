@@ -501,6 +501,8 @@ impl Platform for FakePlatform {
                 Ok(CapResult::Menu { path, items })
             }
             Capability::Browser { .. } => Err(ErrorCode::Unsupported), // wave2/browser: a native app has no tabs
+            // an app that runs under another name once started (`with_launch_alias`) is started by opening something in it too
+            Capability::OpenResource { .. } if self.launch_alias.is_some() => { self.launched.set(true); Ok(CapResult::Done { summary: "opened".into(), verified: true }) }
             Capability::OpenResource { .. } | Capability::FilePickerState { .. } | Capability::FilePickerChoose { .. } | Capability::ListDisplays => Err(ErrorCode::Unsupported),
             Capability::Ocr { .. } => Err(ErrorCode::Unsupported), // wave4/ocr: the engine's pixel provider answers it, never the platform
             Capability::Windows { app } => { // wave3/windows

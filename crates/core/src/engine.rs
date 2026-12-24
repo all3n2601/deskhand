@@ -1,4 +1,5 @@
 use crate::policy::SiteAsk;
+use crate::caps::{Cap, Decision};
 use crate::approvals::{self, ApprovalEvent, ApprovalNotice, ApprovalView, Approvals, Draft, Query, Resolution};
 use crate::menu::{self, Goal, MenuError};
 use crate::plan::{self, Facts, Heal};
@@ -153,6 +154,8 @@ pub enum ActCall {
 pub struct CapJob {
     req: Capability,
     presented: Option<String>,
+    /// An `ask` rule held this request before it ran (it was approved): nothing found afterwards is asked about again.
+    asked: bool,
     credentials_ticket: bool,
     warning: Option<String>,
     actor: String,
@@ -372,6 +375,10 @@ pub struct Engine<P: Platform> {
     // ---- end r4.2 approvals ----
     /// What a pointer action or a `cmd` chord on an app that is not in front does (see `ForegroundRule`).
     foreground_rule: ForegroundRule,
+    /// What the policy file and its last reload were (R4.1), for `doctor`; `None` with no policy file.
+    policy_note: Option<String>,
+    /// Files the agent may not open or hand to an app (the policy file: R4.1), as their real paths.
+    protected_files: Vec<String>,
     /// Each time an app was brought forward for one action, for the audit log (taken by the hub).
     brought_forward: Vec<BroughtForward>,
     /// Fallback read-call counter when `Platform::platform_calls` returns `None`.
@@ -548,7 +555,7 @@ fn plan_shows_app_text(action: &Action, p: &Plan) -> bool {
 impl<P: Platform> Engine<P> {
     pub fn new(platform: P, policy: Policy) -> Self {
         let pixels = platform.pixel_provider().map(crate::PixelSource::new); // wave4/ocr: the backend's own fallback for an empty tree, if it has one
-        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), prefetch: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, brought_forward: vec![], boundary_calls: Default::default() }
+        Self { platform, activity: None, policy, metrics: Metrics::default(), refs: Default::default(), self_heal: false, focus_settle: Duration::ZERO, act_seq: 0, counted_steals: vec![], seq_actor: vec![], focus_pending: vec![], actor_policy: None, actor_host: vec![], actor_host_saturated: false, served: HashMap::new(), served_epoch: HashMap::new(), views: Views::default(), actor: String::new(), pixels, clipboard: ClipboardMode::Off, undo: Stacks::default(), stopped: false, risky: RiskyMode::Allow, budgets: Budgets::default(), budget_state: HashMap::new(), clock: Box::new(SystemClock), last_detail: None, keep_read: false, last_read: None, fingerprints: Fingerprints::default(), guards: Guards::default(), windows_served: HashMap::new(), pixel_seen: HashMap::new(), pixel_ctx: None, secrets: Secrets::none(), approvals: Approvals::default(), approver_present: false, presented_approval: None, last_approval: None, approved_hosts: Default::default(), tab_cache: Default::default(), prefetch: Default::default(), tab_cache_ms: 1_000, approval_clock: Default::default(), foreground_rule: ForegroundRule::Block, policy_note: None, protected_files: vec![], brought_forward: vec![], boundary_calls: Default::default() }
     }
 
     fn platform_tree(&self, app: &str) -> Result<Node, ErrorCode> {
@@ -661,6 +668,7 @@ impl<P: Platform> Engine<P> {
     /// not act here, its read budget is spent), so that nothing is read for it. Counts and spends nothing. The actor is set first.
     pub fn plan_refuses_before_reading(&mut self, app: &str) -> bool {
         if !self.permits(&self.policy, app) || self.is_stopped() { return true; }
+        if self.capability_verdict(Some(app), Cap::Read).0 == Decision::Deny { return true; } // R4.1: a plan of an app it may not read reads nothing
         if self.guards.tracks() && self.guards.taint.mode == TaintMode::Enforce && self.guards.state.check_act(&self.actor, &self.names_of(app)).is_some() { return true; }
         let now = self.clock.now_ms();
         self.session_budget().is_some_and(|b| b.would_refuse_read(now))
@@ -1057,17 +1065,24 @@ impl<P: Platform> Engine<P> {
     /// An `open_resource` judged: what is asked for must be a web address, a mail link or an existing file or folder (see `resource`),
     /// the app it is opened in (named, or the one the system would use) must be one the policy allows, and a program is not run by opening it with the default app or
     /// with an app that runs what it is given (a terminal, the Finder for a program). Answers the request with the resource spelled out (`~` and `file://` become the path).
-    fn resolve_open_resource(&mut self, req: &Capability) -> Result<Capability, ErrorCode> {
+    fn resolve_open_resource(&mut self, req: &Capability) -> Result<(Capability, Option<String>), ErrorCode> {
         let Capability::OpenResource { resource, app, activate } = req else { return Err(ErrorCode::InvalidInput) };
         let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
-        let target = match crate::resource::resolve(resource, &home, |p| std::fs::metadata(p).is_ok()) {
+        // R4.1: a path that is not there is judged in full as if it were (every rule, the ask, the taint gate, the budget) and only
+        // then answered not_found, so the answer to a missing path is the answer to an existing one (see `capability_decide`)
+        let target = match crate::resource::resolve(resource, &home, |_| true) {
             Ok(t) => t,
             Err(crate::resource::Refusal::Invalid(why)) => { self.last_detail = Some(format!("open_resource: {why}")); return Err(ErrorCode::InvalidInput); }
             Err(crate::resource::Refusal::NotFound(why)) => { self.last_detail = Some(format!("open_resource: {why}")); return Err(ErrorCode::NotFound); }
         };
-        // what is checked is what is opened: a path is handed on as the place it really is (a link swapped afterwards leads nowhere new)
+        let missing = match &target {
+            crate::resource::ResourceTarget::File { path } if std::fs::metadata(path).is_err() => Some(format!("open_resource: no file or folder at {}", crate::browser::file_name_for_log(path))),
+            _ => None,
+        };
+        // what is checked is what is opened: a path is handed on as the place it really is (a link swapped afterwards leads nowhere new),
+        // and a missing one as the place it would be (its folders' links followed), so both read alike to the person and the hash
         let argument = match &target {
-            crate::resource::ResourceTarget::File { path } => std::fs::canonicalize(path).ok().map(|c| c.to_string_lossy().into_owned()).filter(|c| c.starts_with('/')).unwrap_or_else(|| path.clone()),
+            crate::resource::ResourceTarget::File { path } => real_place(path),
             other => other.argument().to_string(),
         };
         let is_program = |t: &crate::resource::ResourceTarget| match t {
@@ -1078,6 +1093,7 @@ impl<P: Platform> Engine<P> {
             _ => false,
         };
         let is_file = matches!(target, crate::resource::ResourceTarget::File { .. });
+        if is_file { self.refuse_protected("open_resource", &argument)?; } // R4.1: never the policy file
         // a link file goes where it points, and a page runs its scripts in any app but an editor: either way the site rules would be
         // skipped. Judged on the path as given and on the place it really is (a link named .txt that leads to a page is the page), and by
         // what the file starts with (a page called notes.txt is still a page). `who` is the app that will open it (None: not known)
@@ -1108,7 +1124,7 @@ impl<P: Platform> Engine<P> {
                 return Err(ErrorCode::PolicyBlocked);
             }
         } else {
-            let opener = self.platform.default_opener(&argument);
+            let opener = self.opener_of(&argument);
             if reaches_the_web(opener.as_deref()) {
                 self.metrics.policy_blocks += 1;
                 self.last_detail = Some("open_resource: the default app would follow it to a site or run it as a page: name an editor to open it in, or ask the person".into());
@@ -1118,7 +1134,8 @@ impl<P: Platform> Engine<P> {
                 Some(opener) => { self.check(&opener)?; self.check_actor(&opener)?; }
                 None => {
                     // the app the system would use is unknown: a policy that names apps (allowed, denied or asked about) cannot be kept by guessing
-                    if self.judges().iter().any(|(_, p)| p.restricts() || p.has_ask()) {
+                    // (per-app capability entries name apps too: R4.1)
+                    if self.judges().iter().any(|(_, p)| p.restricts() || p.has_ask() || p.has_app_capabilities()) {
                         self.metrics.policy_blocks += 1;
                         self.last_detail = Some("open_resource: the policy names apps and the app the system would open this with is not known here: name the app to open it in".into());
                         return Err(ErrorCode::PolicyBlocked);
@@ -1132,7 +1149,7 @@ impl<P: Platform> Engine<P> {
                 return Err(ErrorCode::PolicyBlocked);
             }
         }
-        Ok(Capability::OpenResource { resource: argument, app, activate: *activate })
+        Ok((Capability::OpenResource { resource: argument, app, activate: *activate }, missing))
     }
 
     /// A `file_picker_choose` judged: the file must pass the platform's file policy (none, unless the platform says so), and what is handed
@@ -1142,10 +1159,12 @@ impl<P: Platform> Engine<P> {
         if picker_id.is_empty() || picker_id.len() > 64 || picker_id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-')) { self.last_detail = Some("file_picker_choose: picker_id is the id file_picker_state gave".into()); return Err(ErrorCode::InvalidInput); }
         self.check(app)?;
         self.check_actor(app)?;
+        // R4.1: the files capability before the file is looked at, so a refusal never says whether it exists
+        self.refuse_denied_caps(Some(app), &crate::caps::caps_of_capability(req))?;
         let path = match path {
             None => None,
             Some(p) => match self.platform.judge_file(p) {
-                Ok(real) => Some(real),
+                Ok(real) => { self.refuse_protected("file_picker_choose", p)?; self.refuse_protected("file_picker_choose", &real)?; Some(real) }
                 Err(c) => {
                     if c == ErrorCode::PolicyBlocked { self.metrics.policy_blocks += 1; self.last_detail = Some("file_picker_choose: that file may not be handed to an app: the person allows the folders files may come from (--upload-dirs, which needs the daemon started with --browser-bridge), and never a key or a credential".into()); }
                     else { self.last_detail = Some("file_picker_choose: that file is not usable (it is missing, a folder, a link to another kind of thing, or too large): the picker_id is not the problem".into()); }
@@ -1228,9 +1247,13 @@ impl<P: Platform> Engine<P> {
         // opening something changes what is open on the machine: a stop holds it, and what is opened is judged here, before anything
         // goes to the system's opener (which of the two, `req` or the resolved one, goes on is the one the person approves)
         let resolved_open;
+        let mut missing_open: Option<String> = None;
         let req = if let Capability::OpenResource { .. } = req {
             self.refuse_if_stopped()?;
-            resolved_open = self.resolve_open_resource(req)?;
+            self.refuse_open_before_resolving(req)?;
+            let (resolved, missing) = self.resolve_open_resource(req)?;
+            resolved_open = resolved;
+            missing_open = missing;
             &resolved_open
         } else { req };
         // choosing a file in an app's Open panel hands that app a file: the file is judged here, before the platform is asked
@@ -1252,6 +1275,12 @@ impl<P: Platform> Engine<P> {
             Capability::Screenshot { app, .. } | Capability::Zoom { app, .. } | Capability::Ocr { app } | Capability::MenuList { app, .. } | Capability::Browser { app, .. } | Capability::Windows { app } | Capability::FilePickerState { app, .. } | Capability::FilePickerChoose { app, .. } => self.check(app)?,
             _ => {} // (the app an open_resource names was judged in `resolve_open_resource`)
         }
+        // R4.1: the capabilities the request needs (an open_resource is judged for the app it opens in, named or the default one)
+        let req_caps = crate::caps::caps_of_capability(req);
+        if !req_caps.is_empty() {
+            let cap_app = self.capability_app(req);
+            self.refuse_denied_caps(cap_app.as_deref(), &req_caps)?;
+        }
         // zoom: the numbers are judged here, once the policy has said the app may be looked at and before it costs a
         // read token or anything is photographed (whether the rectangle is inside the window is the platform's, which
         // is the one that knows the window's size)
@@ -1267,7 +1296,7 @@ impl<P: Platform> Engine<P> {
             // a tab change in the browser is an action in that app: the same cross-app rule as `act`
             Capability::Browser { app, op } if op.is_write() && !hands_back => self.taint_gate_named(app, "change a browser tab")?,
             Capability::FilePickerChoose { app, .. } => self.taint_gate_named(app, "choose a file in a dialog")?,
-            Capability::OpenResource { app, resource, .. } => { let who = app.clone().or_else(|| self.platform.default_opener(resource)).unwrap_or_else(|| "the default app".into()); self.taint_gate_named(&who, "open a resource")? }
+            Capability::OpenResource { app, resource, .. } => { let who = app.clone().or_else(|| self.opener_of(resource)).unwrap_or_else(|| "the default app".into()); self.taint_gate_named(&who, "open a resource")? }
             _ => None,
         };
         match req {
@@ -1278,16 +1307,19 @@ impl<P: Platform> Engine<P> {
             Capability::FilePickerState { .. } | Capability::ListDisplays | Capability::ClipboardRead | Capability::Screenshot { .. } | Capability::Zoom { .. } | Capability::Ocr { .. } | Capability::MenuList { .. } | Capability::Windows { .. } => self.check_read_budget()?,
         }
         // ---- r4.2 approvals: a clipboard write or a tab opened, selected or navigated, if a rule says ask
-        if let Some(why) = self.ask_capability_why(req) { self.ask_capability_gate(req, why, presented.clone())?; }
+        let asked = match self.ask_capability_why(req) { Some(why) => { self.ask_capability_gate(req, why, presented.clone())?; true } None => false };
         // ---- end r4.2 approvals ----
+        // R4.1: a path that is not there, now that everything an existing one goes through has been passed (rules, taint, the action
+        // token, the ask): only now is it said not to be there
+        if let Some(why) = missing_open { self.last_detail = Some(why); return Err(ErrorCode::NotFound); }
         if matches!(req, Capability::ClipboardWrite { .. }) { self.shadow_clipboard_write(); }
         let pixels = match req { Capability::Ocr { app } => Some(self.ocr_source(app)), _ => None };
-        Ok(CapJob { req: req.clone(), presented, credentials_ticket, warning, actor: self.actor.clone(), detail: self.last_detail.take(), pixels })
+        Ok(CapJob { req: req.clone(), presented, asked, credentials_ticket, warning, actor: self.actor.clone(), detail: self.last_detail.take(), pixels })
     }
 
     /// What follows the platform's answer to a request: see `capability_finish`.
     fn capability_record(&mut self, job: CapJob, ran: CapRan) -> Result<CapResult, ErrorCode> {
-        let CapJob { req, presented, credentials_ticket, warning, .. } = job;
+        let CapJob { req, presented, asked, credentials_ticket, warning, .. } = job;
         let req = &req;
         let mut r = match req {
             Capability::Zoom { .. } => match ran.result {
@@ -1305,6 +1337,23 @@ impl<P: Platform> Engine<P> {
         }
         // r4.2 approvals: where a tab landed can differ from where it was sent
         if let (Capability::Browser { .. }, CapResult::Tab(t)) = (req, &r) { self.ask_landing(req, t, presented)?; }
+        // R4.1: opening something may have started the app under the name it really runs by (as a launch can): judged again by
+        // every name it goes by now, rules and capabilities. It cannot be taken back, so it is not reported as done
+        if let Capability::OpenResource { .. } = req {
+            if let Some(who) = self.capability_app(req) {
+                self.check(&who)?;
+                self.check_actor(&who)?;
+                self.refuse_denied_caps(Some(&who), &crate::caps::caps_of_capability(req))?;
+                // an ask that holds it by that name, which could not be known before: not left looking approved (as a launch)
+                if !asked {
+                    if let Some(why) = self.ask_policy_why(&who, "").or_else(|| self.ask_capability_why(req)) {
+                        self.metrics.approval_refusals += 1;
+                        self.last_detail = Some(format!("{} was opened, and the app turned out to be one that {why}: nothing has been approved for it. Every action in it from now on needs a person's approval first. Do not look for another way to use it", shown(&who)));
+                        return Err(ErrorCode::ApprovalDenied);
+                    }
+                }
+            }
+        }
         match req {
             Capability::ClipboardRead => self.metrics.clipboard_reads += 1,
             Capability::ClipboardWrite { .. } => self.metrics.clipboard_writes += 1,
@@ -1348,7 +1397,12 @@ impl<P: Platform> Engine<P> {
     pub fn with_pixels(mut self, provider: Box<dyn PixelProvider>) -> Self { self.pixels = Some(crate::PixelSource::new(provider)); self }
 
     /// The pixel provider, when `app` may be read from its pixels at all (F5: handed to a call made without the hub lock).
-    pub(crate) fn pixels_for(&self, app: &str) -> Option<crate::PixelSource> { self.pixels.clone().filter(|_| self.platform.pixels_allowed(app)) }
+    /// The pixel reader for `app`, when its window's picture may be read: the platform allows it and (R4.1) the `screenshot`
+    /// capability is `allow` for it now. Everything that photographs ahead of the hub lock (reads, plans, actions) asks here, so
+    /// under `deny` or `ask` no picture is taken and nothing is recognised.
+    pub(crate) fn pixels_for(&self, app: &str) -> Option<crate::PixelSource> {
+        self.pixels.clone().filter(|_| self.platform.pixels_allowed(app)).filter(|_| self.capability_verdict(Some(app), Cap::Screenshot).0 == Decision::Allow)
+    }
 
     fn expected(&self, app: &str, id: &str) -> Option<Expected> {
         let (tree, _) = self.served.get(&self.key(app))?;
@@ -1424,21 +1478,222 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// Whether `policy` lets this app through, judged on every name the app goes by.
-    pub fn permits(&self, policy: &Policy, app: &str) -> bool {
+    /// Every name the app goes by, for a deny or an ask (matched generously), and the names an allow may match (strictly): the
+    /// name asked for and the app's own bundle name, never an outer app's or a helper's.
+    fn policy_names(&self, app: &str) -> (Vec<String>, Vec<String>) {
         let aliases = self.platform.aliases(app);
         // `Name#pid` is one instance of `Name`: a deny of the app reaches it, whether or not that process is there to be looked up
         let (base, pid) = crate::split_instance(app);
         // and a rule written for one instance by another name of the app (`Microsoft Teams#5` for `MSTeams#5`) holds it too
         let per_instance: Vec<String> = pid.map(|p| aliases.iter().map(|a| format!("{a}#{p}")).collect()).unwrap_or_default();
-        let deny: Vec<&str> = std::iter::once(app).chain((base != app).then_some(base)).chain(aliases.iter().map(String::as_str)).chain(per_instance.iter().map(String::as_str)).collect();
-        // an allow reaches the name asked for and the app's own bundle name, not an outer app's or a helper's
-        let own = self.platform.own_name(app);
-        let allow: Vec<&str> = std::iter::once(app).chain(own.as_deref()).collect();
+        let deny: Vec<String> = std::iter::once(app.to_string()).chain((base != app).then(|| base.to_string())).chain(aliases).chain(per_instance).collect();
+        let allow: Vec<String> = std::iter::once(app.to_string()).chain(self.platform.own_name(app)).collect();
+        (deny, allow)
+    }
+
+    /// Whether `policy` lets this app through, judged on every name the app goes by.
+    pub fn permits(&self, policy: &Policy, app: &str) -> bool {
+        let (deny, allow) = self.policy_names(app);
+        let (deny, allow): (Vec<&str>, Vec<&str>) = (deny.iter().map(String::as_str).collect(), allow.iter().map(String::as_str).collect());
         // a bare name reaches whichever instance runs: while a deny is written for one instance of it, the bare name is refused too
-        if pid.is_none() && policy.deny_for_an_instance_of(&deny).is_some() { return false; }
+        if crate::split_instance(app).1.is_none() && policy.deny_for_an_instance_of(&deny).is_some() { return false; }
         policy.allows_names(&deny, &allow)
     }
+
+    // ---- R4.1 capability matrix ----
+    /// One capability of `app` (`None`: a request about no app, such as the clipboard) under every policy that judges the call (the
+    /// daemon's and the acting session's): the strictest answer, with the rule that gave it in words.
+    pub fn capability_verdict(&self, app: Option<&str>, cap: Cap) -> (Decision, String) {
+        self.capability_verdicts(app, &[cap]).pop().unwrap_or((Decision::Allow, String::new()))
+    }
+
+    /// `capability_verdict` for several capabilities of one app, with the app's names looked up once (not once a capability).
+    fn capability_verdicts(&self, app: Option<&str>, caps: &[Cap]) -> Vec<(Decision, String)> {
+        let judges: Vec<(&'static str, &Policy)> = self.judges().into_iter().filter(|(_, p)| p.has_capabilities()).collect();
+        if judges.is_empty() { return caps.iter().map(|c| (Decision::Allow, format!("no rule names {c}: allow (the v1 default)"))).collect(); }
+        let names = app.map(|a| self.policy_names(a));
+        let (deny, allow): (Vec<&str>, Vec<&str>) = names.as_ref().map_or((vec![], vec![]), |(d, a)| (d.iter().map(String::as_str).collect(), a.iter().map(String::as_str).collect()));
+        caps.iter().map(|&cap| {
+            let mut best: Option<(Decision, String)> = None;
+            for (who, p) in &judges {
+                let v = p.capability(cap, &deny, &allow);
+                if best.as_ref().is_none_or(|(d, _)| v.decision.strictness() > d.strictness()) { best = Some((v.decision, format!("{who}: {}", v.rule()))); }
+            }
+            best.unwrap_or((Decision::Allow, String::new()))
+        }).collect()
+    }
+
+    /// Refuse (`policy_blocked`, counted, with the rule in the detail) when the policy denies any of `caps` for `app`.
+    fn refuse_denied_caps(&mut self, app: Option<&str>, caps: &[Cap]) -> Result<(), ErrorCode> {
+        for (&c, (d, rule)) in caps.iter().zip(self.capability_verdicts(app, caps)) {
+            if d == Decision::Deny {
+                self.metrics.policy_blocks += 1;
+                self.last_detail = Some(format!("the policy denies the {c} capability{}: {rule}. Nothing was done. Do not look for another way to do it; `deskhand policy explain` says why", app.map_or(String::new(), |a| format!(" for {}", shown(a)))));
+                return Err(ErrorCode::PolicyBlocked);
+            }
+        }
+        Ok(())
+    }
+
+    /// The rule that asks about one of `caps` for `app`, in words; `None` when none does.
+    fn capability_ask_why(&self, app: Option<&str>, caps: &[Cap]) -> Option<String> {
+        caps.iter().zip(self.capability_verdicts(app, caps)).find_map(|(&c, (d, rule))| (d == Decision::Ask).then(|| format!("{rule} (the {c} capability)")))
+    }
+
+    /// The foreground rule for this app: the stricter of `--foreground` (and the file's `foreground`) and the `foreground`
+    /// capability. A capability `allow` never widens the rule; `deny` makes it `block`, `ask` makes it `ask`.
+    fn fg_rule(&self, app: &str) -> ForegroundRule {
+        if !self.judges().iter().any(|(_, p)| p.has_capabilities()) { return self.foreground_rule; }
+        let as_rule = match self.capability_verdict(Some(app), Cap::Foreground).0 { Decision::Deny => ForegroundRule::Block, Decision::Ask => ForegroundRule::Ask, Decision::Allow => ForegroundRule::Allow };
+        self.foreground_rule.stricter(as_rule)
+    }
+
+    /// Every step of the decision for one capability of `app` (`None`: no app, the clipboard), decided with the functions every call is
+    /// judged with: `permits` (the app rules, on every name the platform knows the app by), `capability_verdict` (the matrix), the
+    /// `ask` gates' own question for each action kind of that capability, and the engine's gates (`--clipboard`, the foreground
+    /// rule for this app). The decision is the strictest that some call of that capability can get: with `ask.actions` naming
+    /// `type_text`, `input` is `ask` (a `press_key` is not asked about; the step says which kinds are).
+    pub fn explain(&self, app: Option<&str>, cap: Cap) -> crate::Explanation {
+        let names = app.map(|a| self.policy_names(a));
+        let (deny, allow): (Vec<&str>, Vec<&str>) = names.as_ref().map_or((vec![], vec![]), |(d, a)| (d.iter().map(String::as_str).collect(), a.iter().map(String::as_str).collect()));
+        let mut steps = self.policy.describe(cap, &deny, &allow);
+        let mut d = match app {
+            Some(a) if !self.permits(&self.policy, a) => Decision::Deny,
+            Some(a) if self.actor_policy.as_ref().is_some_and(|p| !self.permits(p, a)) => { steps.push("this session's policy refuses the app: deny".into()); Decision::Deny }
+            None if self.policy.is_broken() => Decision::Deny,
+            _ => Decision::Allow,
+        };
+        let (cd, rule) = self.capability_verdict(app, cap);
+        if self.actor_policy.is_some() { steps.push(format!("capability, all policies: {rule}")); }
+        d = d.stricter(cd);
+        let asked: Vec<String> = crate::ASK_KINDS.iter().filter(|k| crate::caps::caps_of_kind(k).contains(&cap)).filter_map(|k| self.ask_why_for_kind(app, k).map(|w| format!("{k} ({w})"))).collect();
+        if !asked.is_empty() {
+            steps.push(format!("ask rules: these actions of this capability are asked about: {}", asked.join(", ")));
+            d = d.stricter(Decision::Ask);
+        }
+        match cap {
+            Cap::Clipboard => match (self.clipboard.can_read(), self.clipboard.can_write()) {
+                (false, false) => { steps.push("engine: --clipboard off (the default): the clipboard is off whatever the policy says: deny".into()); d = Decision::Deny; }
+                (true, false) => steps.push("engine: --clipboard read: clipboard_write is refused whatever the policy says".into()),
+                (false, true) => steps.push("engine: --clipboard write: clipboard_read is refused whatever the policy says".into()),
+                (true, true) => steps.push("engine: --clipboard both".into()),
+            },
+            Cap::Foreground => steps.push(format!("engine: a bring-forward for a pointer action or chord in this app follows --foreground {} (the stricter of the flag and this capability)", app.map_or(self.foreground_rule, |a| self.fg_rule(a)))),
+            Cap::Act if self.risky != RiskyMode::Allow => steps.push(format!("engine: the risky-action gate is on: a press on a control labelled Send, Delete, Buy ... is {}", if self.risky == RiskyMode::Deny { "refused" } else { "asked about" })),
+            _ => {}
+        }
+        steps.push(format!("result: {d} (deny beats ask beats allow)"));
+        crate::Explanation { cap, decision: d, steps }
+    }
+
+    /// The question the act and capability gates ask about one action kind (see `ask_policy_why` and `ask_capability_why`): a zoom
+    /// is a read, held only by a rule that names it; a request about no app only by a rule on its kind.
+    fn ask_why_for_kind(&self, app: Option<&str>, kind: &str) -> Option<String> {
+        match app {
+            Some(a) if kind != "zoom" => self.ask_policy_why(a, kind),
+            _ => self.judges().into_iter().find(|(_, p)| p.asks_kind(kind)).map(|(who, _)| format!("{who} asks about {kind}")),
+        }
+    }
+
+    /// A read of an app (a watch, which goes around `tree`): the app policy and the `read` capability.
+    pub fn check_read(&mut self, app: &str) -> Result<(), ErrorCode> {
+        self.check(app)?;
+        self.refuse_denied_caps(Some(app), &[Cap::Read])
+    }
+
+    /// Swap in a new policy (R4.1 hot reload): `Some` is a valid file merged with the flags, `None` a file that cannot be used,
+    /// which blocks everything. One step: no call sees half of each. Requests parked on `ask` that the new policy refuses are
+    /// withdrawn (see `recheck_approvals`); the number withdrawn is returned. `note` is what `doctor` shows from now on.
+    pub fn apply_policy(&mut self, eff: Option<&crate::Effective>, note: String) -> usize {
+        match eff {
+            Some(e) => {
+                self.policy = e.policy();
+                self.risky = e.risky;
+                self.foreground_rule = e.foreground;
+            }
+            None => self.policy = Policy::broken(),
+        }
+        self.policy_note = Some(note);
+        // ids read from a window's picture were served under the old rules: none is aimed at again without a new read
+        self.pixel_seen.clear();
+        self.recheck_approvals()
+    }
+
+    /// The risky-action gate in force (a reload can raise it: `ask.risky`).
+    pub fn risky_mode(&self) -> RiskyMode { self.risky }
+
+    /// The foreground rule in force (`--foreground` and the file's `foreground`, before the capability).
+    pub fn foreground_rule(&self) -> ForegroundRule { self.foreground_rule }
+
+    /// The note `doctor` shows about the policy file (set at startup and by every reload).
+    pub fn set_policy_note(&mut self, note: Option<String>) { self.policy_note = note; }
+
+    /// The same, when the engine is built.
+    pub fn with_policy_note(mut self, note: Option<String>) -> Self { self.policy_note = note; self }
+
+    /// A file the agent may never open (`open_resource`) or choose in an Open panel (`file_picker_choose`): the policy file, which
+    /// is read again while running, so an agent that could edit it could change its own rules. Kept as its real path.
+    pub fn with_protected_file(mut self, path: &str) -> Self {
+        let real = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
+        if !self.protected_files.contains(&real) { self.protected_files.push(real); }
+        self
+    }
+
+    /// `with_protected_file` for an optional path.
+    pub fn with_protected_files(self, path: Option<&str>) -> Self { match path { Some(p) => self.with_protected_file(p), None => self } }
+
+    /// Whether `path` (as the engine is about to hand it on) is one of the protected files; sets the detail when it is.
+    fn refuse_protected(&mut self, tool: &str, path: &str) -> Result<(), ErrorCode> {
+        let real = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
+        // a hard link is another path to the same file: compared by device and inode as well (Unix)
+        #[cfg(unix)]
+        let same_file = {
+            use std::os::unix::fs::MetadataExt;
+            let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+            id(&real).is_some_and(|me| self.protected_files.iter().any(|p| id(p) == Some(me)))
+        };
+        #[cfg(not(unix))]
+        let same_file = false;
+        if self.protected_files.contains(&real) || same_file {
+            self.metrics.policy_blocks += 1;
+            self.last_detail = Some(format!("{tool}: that is deskhand's policy file, which the agent may not open or hand to an app (it is read again while running). Nothing was done; ask the person"));
+            return Err(ErrorCode::PolicyBlocked);
+        }
+        Ok(())
+    }
+
+    /// Judge every waiting request and every unspent approval again under the daemon's policy as it is now: one whose app it
+    /// refuses, or one of whose capabilities it denies, is withdrawn (denied by `policy reload`). Never approves anything.
+    pub fn recheck_approvals(&mut self) -> usize {
+        let now = self.approvals_now();
+        let open = self.approvals.open_requests(now);
+        let mut out: Vec<(String, String)> = vec![];
+        for (view, caps) in open {
+            let reason = if self.policy.is_broken() {
+                Some("the policy file is not valid, so everything is blocked".to_string())
+            } else if !view.app.is_empty() && !self.permits(&self.policy, &view.app) {
+                Some(format!("the policy no longer allows {}", shown(&view.app)))
+            } else {
+                let app = (!view.app.is_empty()).then_some(view.app.as_str());
+                let judged: Vec<(Decision, String)> = caps.iter().map(|&c| self.policy_capability(app, c)).collect();
+                judged.into_iter().find(|(d, _)| *d == Decision::Deny).map(|(_, r)| format!("the policy now denies it ({r})"))
+            };
+            if let Some(r) = reason { out.push((view.id, r)); }
+        }
+        let n = out.len();
+        for (id, why) in out { self.approvals.withdraw(now, &id, &format!("policy reload: {why}")); }
+        self.sync_approval_metrics();
+        n
+    }
+
+    /// One capability under the daemon's own policy only (a reload changes that one, not a session's).
+    fn policy_capability(&self, app: Option<&str>, cap: Cap) -> (Decision, String) {
+        let names = app.map(|a| self.policy_names(a));
+        let (deny, allow): (Vec<&str>, Vec<&str>) = names.as_ref().map_or((vec![], vec![]), |(d, a)| (d.iter().map(String::as_str).collect(), a.iter().map(String::as_str).collect()));
+        let v = self.policy.capability(cap, &deny, &allow);
+        (v.decision, v.rule())
+    }
+    // ---- end R4.1 capability matrix ----
 
     pub fn tree(&mut self, app: &str) -> Result<Node, ErrorCode> { self.tree_view(app, true) }
 
@@ -1458,7 +1713,7 @@ impl<P: Platform> Engine<P> {
         self.activity_begin(app);
         self.last_detail = None;
         self.last_read = None;
-        match self.check(app).and_then(|()| self.check_read_budget()) {
+        match self.check(app).and_then(|()| self.refuse_denied_caps(Some(app), &[Cap::Read])).and_then(|()| self.check_read_budget()) {
             Ok(()) => Ok(ReadTicket { app: app.to_string(), menus, pixels: self.pixels_for(app), pixel_read: None }),
             Err(e) => { self.activity_end::<()>(app, &Err(e)); Err(e) }
         }
@@ -1487,9 +1742,15 @@ impl<P: Platform> Engine<P> {
         // A fallback that cannot read (no permission, no window) leaves the tree empty, with the reason in a note:
         // an empty tree was never an error, and it is not one now.
         let mut from_pixels = false;
-        if node.children.is_empty() {
+        // R4.1: text read from the window's picture is a picture of the app: the `screenshot` capability must allow it (an `ask`
+        // cannot be held inside a read, so it skips the fallback too; `pixels_for` took no picture ahead of the lock either)
+        let pixels_refused = (node.children.is_empty() && self.pixels.is_some()).then(|| self.capability_verdict(Some(app), Cap::Screenshot)).filter(|(d, _)| *d != Decision::Allow);
+        if let Some((d, rule)) = &pixels_refused {
+            node.note = Some(format!("no accessibility tree, and the text on the window's picture was not read: the policy says {d} for the screenshot capability ({rule})"));
+        }
+        if node.children.is_empty() && pixels_refused.is_none() {
             // made already, without the hub lock, when the daemon read the app that way (F5); else here, never waiting for another read of pixels
-            let answer = pre.or_else(|| self.pixels.as_ref().filter(|_| self.platform.pixels_allowed(app)).map(|p| p.try_read(app)));
+            let answer = pre.or_else(|| self.pixels_for(app).map(|p| p.try_read(app)));
             if let Some(crate::PixelAnswer { result: read, why, .. }) = answer {
                 self.metrics.pixel_reads += 1;
                 match read {
@@ -1622,6 +1883,9 @@ impl<P: Platform> Engine<P> {
         self.pixel_ctx = None; // wave4/ocr
         self.refuse_if_stopped()?;
         self.check(app)?;
+        // R4.1: the capabilities the action needs (act, input, foreground), before it costs a budget token, like a policy block
+        let action_caps = crate::caps::caps_of_action(action);
+        self.refuse_denied_caps(Some(app), &action_caps)?;
         // ---- wave4/ocr: no accessibility element stands behind a text read from pixels
         if let Some(id) = plan::target_of(action).filter(|id| self.is_pixel_id(app, id)) {
             self.last_detail = Some(pixel_unsupported(id));
@@ -1650,6 +1914,8 @@ impl<P: Platform> Engine<P> {
         // refused before it costs a budget token and before the value is loaded
         if let Action::TypeSecret { name } = action { self.gate_secret(app, name)?; }
         // ---- end r4.5 secrets ----
+        // R4.1: aiming at a text read from pixels takes a picture: the screenshot capability is judged before a token is spent
+        if let Action::Pointer(p) = action { self.refuse_pixel_aim(app, p)?; }
         self.spend_action()?;
         // the element the agent meant, before self-heal moves it: the gate judges that one as well as the one hit
         let meant = risky_meant(action);
@@ -1769,9 +2035,10 @@ impl<P: Platform> Engine<P> {
         let mut asked_before = false;
         // bringing an app forward is an activation: a rule that asks about `activate_app` holds it too
         let bring_kind = bring.as_ref().map(|_| "activate_app");
-        let why = [Some(approvals::kind_of(original)), Some(approvals::kind_of(action)), approvals::also_kind_of(original), approvals::also_kind_of(action), bring_kind].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask);
-        let bring_why = match (&bring, self.foreground_rule) {
-            (Some(prev), ForegroundRule::Ask) => Some(format!("--foreground ask: {} is not in front ({} is)", shown(app), self.visible_name(prev))),
+        let why = [Some(approvals::kind_of(original)), Some(approvals::kind_of(action)), approvals::also_kind_of(original), approvals::also_kind_of(action), bring_kind].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or_else(|| self.capability_ask_why(Some(app), &action_caps)).or(risky_ask);
+        let bring_why = match (&bring, self.fg_rule(app)) {
+            (Some(prev), ForegroundRule::Ask) if self.foreground_rule == ForegroundRule::Ask => Some(format!("--foreground ask: {} is not in front ({} is)", shown(app), self.visible_name(prev))),
+            (Some(prev), ForegroundRule::Ask) => Some(format!("{} (the foreground capability): {} is not in front ({} is)", self.capability_verdict(Some(app), Cap::Foreground).1, shown(app), self.visible_name(prev))),
             _ => None,
         };
         let why = match (why, bring_why) { (Some(w), Some(b)) => Some(format!("{w}; {b}")), (w, b) => w.or(b) };
@@ -1807,7 +2074,7 @@ impl<P: Platform> Engine<P> {
         let front_needed = self.platform.foreground(app, action) != crate::Foreground::NotNeeded;
         Ok(ActJob {
             app: app.to_string(), action: action.clone(), actor: self.actor.clone(), actor_policy: self.actor_policy.clone(), actor_host: self.actor_host.clone(),
-            detail: self.last_detail.take(), warnings, healed_from, anchored, pixel_lines, undoing, bring, rule: self.foreground_rule, front_needed, asked_before, before, seq, wants_front, t0,
+            detail: self.last_detail.take(), warnings, healed_from, anchored, pixel_lines, undoing, bring, rule: self.fg_rule(app), front_needed, asked_before, before, seq, wants_front, t0,
         })
     }
 
@@ -1815,7 +2082,7 @@ impl<P: Platform> Engine<P> {
     /// and the outcome's wording are all here, as they always were. Other calls may have run since `act_begin`, so whatever an action
     /// leaves behind belongs to (who is acting, its policy, what the last refusal said) is set again first.
     pub fn act_finish(&mut self, job: ActJob, ran: ActRan) -> Result<Outcome, ErrorCode> {
-        let ActJob { app, action, actor, actor_policy, actor_host, detail, warnings, healed_from, anchored, pixel_lines, undoing, bring, asked_before, before, seq, wants_front, t0, .. } = job;
+        let ActJob { app, action, actor, actor_policy, actor_host, detail, warnings, healed_from, anchored, pixel_lines, undoing, bring, rule, asked_before, before, seq, wants_front, t0, .. } = job;
         self.set_actor(&actor);
         self.actor_policy = actor_policy;
         self.actor_host = actor_host;
@@ -1826,7 +2093,7 @@ impl<P: Platform> Engine<P> {
         // how bringing the app forward went (made by the call step) and what it said, which replaces what the decision had said so far
         let brought = brought.map(|(r, d)| { if d.is_some() { self.last_detail = d; } r });
         if unlocked { self.metrics.unlocked_actions += 1; }
-        let r = self.act_record(app, action, result, ms, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, asked_before, before, seq, wants_front, t0);
+        let r = self.act_record(app, action, result, ms, warnings, healed_from, anchored, pixel_lines, undoing, bring, brought, rule, asked_before, before, seq, wants_front, t0);
         // R4.9: the reason the platform gave on the thread that made the call, unless something already explained it
         if matches!(r, Err(ErrorCode::Unavailable | ErrorCode::NotFound)) && self.last_detail.is_none() { self.last_detail = why; }
         self.activity_end(app, &r);
@@ -1834,7 +2101,7 @@ impl<P: Platform> Engine<P> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn act_record(&mut self, app: &str, action: &Action, result: Result<Outcome, ErrorCode>, ms: u64, warnings: Vec<String>, healed_from: Option<String>, anchored: Vec<String>, pixel_lines: Vec<String>, undoing: Option<UndoRecord>, bring: Option<String>, brought: Option<Result<(), ErrorCode>>, asked_before: bool, before: Option<String>, seq: u64, wants_front: bool, t0: Instant) -> Result<Outcome, ErrorCode> {
+    fn act_record(&mut self, app: &str, action: &Action, result: Result<Outcome, ErrorCode>, ms: u64, warnings: Vec<String>, healed_from: Option<String>, anchored: Vec<String>, pixel_lines: Vec<String>, undoing: Option<UndoRecord>, bring: Option<String>, brought: Option<Result<(), ErrorCode>>, rule: ForegroundRule, asked_before: bool, before: Option<String>, seq: u64, wants_front: bool, t0: Instant) -> Result<Outcome, ErrorCode> {
         // the agent's pointer is shown only for a pointer action the backend delivered: every gate passed (the backend's own
         // check for a window over the point and for the front included), and a bring-forward, if there was one, worked
         if result.is_ok() { self.activity_pointer(app, action); }
@@ -1857,7 +2124,7 @@ impl<P: Platform> Engine<P> {
             let prev_name = prev.split_once(" [").map_or(prev.as_str(), |(n, _)| n);
             let (did, code) = match brought { Ok(()) => ("brought forward", "ok".to_string()), Err(e) => ("could not be brought forward", e.as_str().to_string()) };
             if self.brought_forward.len() >= MAX_BROUGHT_FORWARD { self.brought_forward.remove(0); } // nothing drains it in-process
-            self.brought_forward.push(crate::BroughtForward { app: app.to_string(), detail: format!("{did} (--foreground {}) for {}; {prev_name} had been in front; {handed}", self.foreground_rule, crate::hub::describe(action)), result: code });
+            self.brought_forward.push(crate::BroughtForward { app: app.to_string(), detail: format!("{did} (--foreground {}) for {}; {prev_name} had been in front; {handed}", rule, crate::hub::describe(action)), result: code });
         }
         self.tab_cache.borrow_mut().retain(|(a, _), _| *a != self.actor); // an action may have moved a tab: nothing listed before it holds
         let mut after = self.platform.frontmost();
@@ -1879,7 +2146,10 @@ impl<P: Platform> Engine<P> {
         // A name that was not running could not be resolved before launching (and `open -a` takes names the
         // policy may spell differently). Now that it runs, ask again with every name it goes by.
         let result = match (&result, action) {
-            (Ok(_), Action::Launch { .. }) => self.check(app).and_then(|()| self.check_actor(app)).and_then(|()| if asked_before { Ok(()) } else { self.launch_ask_recheck(app) }).and(result),
+            (Ok(_), Action::Launch { .. }) => self.check(app).and_then(|()| self.check_actor(app))
+                // R4.1: and its capabilities, under every name it goes by (`Code: act=deny` holds a launch of `Visual Studio Code`)
+                .and_then(|()| self.refuse_denied_caps(Some(app), &crate::caps::caps_of_action(action)))
+                .and_then(|()| if asked_before { Ok(()) } else { self.launch_ask_recheck(app, action) }).and(result),
             _ => result,
         };
         // --- app fingerprints: what the result says about the app (kinds and flags only, never content)
@@ -1907,7 +2177,7 @@ impl<P: Platform> Engine<P> {
                     o.summary = format!("{} (healed from {old})", o.summary);
                     o.healed_from = Some(old);
                 }
-                if let Some(h) = &handed { o.summary = format!("{} [foreground: brought {} forward for this action (--foreground {}); {h}]", o.summary, shown(app), self.foreground_rule); }
+                if let Some(h) = &handed { o.summary = format!("{} [foreground: brought {} forward for this action (--foreground {}); {h}]", o.summary, shown(app), rule); }
                 if !anchored.is_empty() { o.summary = format!("{} [anchor {}]", o.summary, anchored.join("; ")); }
                 if !pixel_lines.is_empty() { o.summary = format!("{} [ocr {}]", o.summary, pixel_lines.join("; ")); } // wave4/ocr
                 if !o.verified {
@@ -1926,8 +2196,8 @@ impl<P: Platform> Engine<P> {
                 if let (Some(h), Some(b)) = (&handed, brought) {
                     let what = match (b, e) {
                         (Err(_), _) => None, // the bring-forward said why
-                        (Ok(()), ErrorCode::ForegroundRequired) => Some(format!("{} was brought forward for this action (--foreground {}) and it was still refused: another app's window is over that point, or the app lost the front before the action went out (bringing it forward again will not move that window; ask the person)", shown(app), self.foreground_rule)),
-                        (Ok(()), _) => Some(format!("{} was brought forward for this action (--foreground {}) and the action failed ({e})", shown(app), self.foreground_rule)),
+                        (Ok(()), ErrorCode::ForegroundRequired) => Some(format!("{} was brought forward for this action (--foreground {}) and it was still refused: another app's window is over that point, or the app lost the front before the action went out (bringing it forward again will not move that window; ask the person)", shown(app), rule)),
+                        (Ok(()), _) => Some(format!("{} was brought forward for this action (--foreground {}) and the action failed ({e})", shown(app), rule)),
                     };
                     let parts: Vec<String> = [self.last_detail.take(), what, Some(h.clone())].into_iter().flatten().collect();
                     self.last_detail = Some(parts.join("; "));
@@ -2053,12 +2323,25 @@ impl<P: Platform> Engine<P> {
     /// read serves a whole drag. `None` when the action names none. The read is the engine's own, like a self-heal
     /// read: it costs a read token, it is not charged by size and not shown to the model. A text that is gone, or
     /// that reads the same in several places with none where it was, is refused, with the reason as the detail.
+    /// R4.1: finding a text read from pixels again takes a picture of the window, so it needs the screenshot capability as it
+    /// stands now (a reload may have denied it since the id was read): refused, nothing photographed, rather than held for an
+    /// approval. Nothing to judge when the pointer names no such text.
+    fn refuse_pixel_aim(&mut self, app: &str, p: &Pointer) -> Result<(), ErrorCode> {
+        if !p.spots().into_iter().filter_map(Spot::element_id).any(|id| self.is_pixel_id(app, id)) { return Ok(()); }
+        let (d, rule) = self.capability_verdict(Some(app), Cap::Screenshot);
+        if d == Decision::Allow { return Ok(()); }
+        self.metrics.policy_blocks += 1;
+        self.last_detail = Some(format!("aiming at text read from the window's picture takes a new picture, and the policy says {d} for the screenshot capability ({rule}): nothing was photographed or sent. Click a point, or an element from read_tree"));
+        Err(ErrorCode::PolicyBlocked)
+    }
+
     fn resolve_pixel_spots(&mut self, app: &str, p: &Pointer) -> Result<Option<(Pointer, PixelCtx)>, ErrorCode> {
         let mut ids: Vec<String> = vec![];
         for id in p.spots().into_iter().filter_map(Spot::element_id) {
             if self.is_pixel_id(app, id) && !ids.iter().any(|i| i == id) { ids.push(id.to_string()); }
         }
         if ids.is_empty() { return Ok(None); }
+        self.refuse_pixel_aim(app, p)?;
         self.check_read_budget()?;
         let Some(provider) = &self.pixels else { return Err(ErrorCode::Unsupported) };
         // made already without the hub lock when the daemon could (F5); else here, never waiting for another read of pixels
@@ -2150,7 +2433,7 @@ impl<P: Platform> Engine<P> {
                 *forecast = Some(why);
             }
         }
-        let facts = Facts { self_heal: self.self_heal, heal: Heal::Unchecked, foreground: self.platform.foreground(app, &aimed), rule: self.foreground_rule };
+        let facts = Facts { self_heal: self.self_heal, heal: Heal::Unchecked, foreground: self.platform.foreground(app, &aimed), rule: self.fg_rule(app) };
         let mut planned = plan::plan(app, &Node::new("", "AXApplication"), &aimed, &facts);
         planned.action = crate::hub::describe(action);
         planned.notes.push(format!("the point ({lines}) comes from reading the window's pixels now: the text is found again by what it says and where it was"));
@@ -2237,7 +2520,7 @@ impl<P: Platform> Engine<P> {
                     p.notes.push("the app is not activated: the window comes forward inside the app, and the app may stay behind others".into());
                 }
                 let target = p.target.take();
-                p = plan::window_front(p, app, action, front, self.foreground_rule);
+                p = plan::window_front(p, app, action, front, self.fg_rule(app));
                 if p.target.is_none() { p.target = target; }
             }
             crate::WindowOp::Close => p.notes.push("closing can lose unsaved work and deskhand does not check for it; the close button is pressed, never a key".into()),
@@ -2400,6 +2683,12 @@ impl<P: Platform> Engine<P> {
             self.metrics.policy_blocks += 1;
             return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, "the policy does not allow this app; it was not read"));
         }
+        // R4.1: a capability the action needs that the policy denies, or `read` (a plan reads the app, and says what it found)
+        let needs: Vec<Cap> = std::iter::once(Cap::Read).chain(crate::caps::caps_of_action(action)).collect();
+        if let Some((c, rule)) = needs.into_iter().map(|c| (c, self.capability_verdict(Some(app), c))).find(|(_, (d, _))| *d == Decision::Deny).map(|(c, (_, r))| (c, r)) {
+            self.metrics.policy_blocks += 1;
+            return Ok(Plan::refused(app, action, ErrorCode::PolicyBlocked, format!("the policy denies the {c} capability for {}: {rule}; it was not read", shown(app))));
+        }
         // what the real call would answer before it looked at anything: a stop, a limit on reads
         if self.is_stopped() {
             return Ok(Plan::refused(app, action, ErrorCode::Stopped, "the person pressed Escape twice: every action is refused until they resume (`deskhand resume`); reads still work"));
@@ -2504,7 +2793,7 @@ impl<P: Platform> Engine<P> {
                 return Ok(Plan::refused(app, action, ErrorCode::RiskyBlocked, format!("{why}; the risky-action gate (--risky deny) would refuse it")));
             }
         }
-        let facts = Facts { self_heal: self.self_heal, heal, foreground: self.platform.foreground(app, action), rule: self.foreground_rule };
+        let facts = Facts { self_heal: self.self_heal, heal, foreground: self.platform.foreground(app, action), rule: self.fg_rule(app) };
         let mut planned = plan::plan(app, &tree, action, &facts);
         if let Some(n) = anchor_note { planned.notes.push(n.into()); }
         Ok(planned)
@@ -2755,8 +3044,8 @@ impl<P: Platform> Engine<P> {
         // ---- r4.2 approvals: say it would ask (and park nothing); an unspent approval for exactly this action says it would run
         if p.verdict != crate::PlanVerdict::Refused {
             // bringing the app forward (`--foreground`) is an activation, which a rule on `activate_app` holds, as `act` does
-            let brings = self.foreground_rule != ForegroundRule::Block && self.platform.foreground(app, action) == crate::Foreground::NotInFront;
-            let why = [Some(approvals::kind_of(action)), approvals::also_kind_of(action), brings.then_some("activate_app")].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or(risky_ask.map(|w| format!("the risky-action gate (--risky ask) would match: {w}")));
+            let brings = self.fg_rule(app) != ForegroundRule::Block && self.platform.foreground(app, action) == crate::Foreground::NotInFront;
+            let why = [Some(approvals::kind_of(action)), approvals::also_kind_of(action), brings.then_some("activate_app")].into_iter().flatten().find_map(|k| self.ask_policy_why(app, k)).or_else(|| self.capability_ask_why(Some(app), &crate::caps::caps_of_action(action))).or(risky_ask.map(|w| format!("the risky-action gate (--risky ask) would match: {w}")));
             if let Some(why) = why { self.plan_ask(app, action, why, &mut p); }
             // `--foreground ask` marked the plan in `plan::plan`, which cannot know whether anyone can approve
             const NOBODY: &str = "nobody is connected to approve it right now, so it would be refused (approval_denied)";
@@ -2896,8 +3185,53 @@ impl<P: Platform> Engine<P> {
         None
     }
 
+    /// The app a request's capabilities are judged for: the one it names, or for an open_resource without one, the app the system
+    /// would open it with (`None`: no app, or not known: only the global capability values apply).
+    /// R4.1: an `open_resource` the policy refuses whatever it names is refused before the resource is looked for, so a refusal
+    /// never says whether a path exists. With an app named: that app's rules and capabilities. With none: the global capabilities,
+    /// when no per-app entry could change the answer for the default app (that one is judged once it is known, after resolving).
+    fn refuse_open_before_resolving(&mut self, req: &Capability) -> Result<(), ErrorCode> {
+        let Capability::OpenResource { app, .. } = req else { return Ok(()) };
+        if !self.judges().iter().any(|(_, p)| p.has_capabilities()) && app.is_none() { return Ok(()); }
+        let caps = crate::caps::caps_of_capability(req);
+        match app.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            // a name that is not one is refused as invalid input by `resolve_open_resource`, which says why
+            Some(a) if a.len() > 200 || a.chars().any(char::is_control) || a.starts_with('-') => Ok(()),
+            Some(a) => {
+                let a = a.to_string();
+                self.check(&a)?;
+                self.check_actor(&a)?;
+                self.refuse_denied_caps(Some(&a), &caps)
+            }
+            // per capability: a per-app entry for it could decide for the default app, known only once the resource is resolved;
+            // without one the global value is the answer up front (a `foreground` entry does not defer a `files` deny)
+            None => {
+                let up_front: Vec<Cap> = caps.iter().copied().filter(|c| !self.judges().iter().any(|(_, p)| p.has_app_entry_for(&[*c]))).collect();
+                self.refuse_denied_caps(None, &up_front)
+            }
+        }
+    }
+
+    /// The app the system would open `argument` with: as the platform answers for it, or for its kind (by its name) when it cannot
+    /// answer for the thing itself (a path that is not there): the same answer for a missing path and an existing one of that kind.
+    fn opener_of(&self, argument: &str) -> Option<String> {
+        self.platform.default_opener(argument).or_else(|| self.platform.default_opener_for_type(argument))
+    }
+
+    fn capability_app(&self, req: &Capability) -> Option<String> {
+        match req {
+            Capability::OpenResource { resource, app, .. } => app.clone().or_else(|| self.opener_of(resource)),
+            other => other.app().map(str::to_string),
+        }
+    }
+
     /// The `ask` rule that holds this capability (a clipboard write, a tab opened, selected or navigated), if one does.
     fn ask_capability_why(&self, req: &Capability) -> Option<String> {
+        // R4.1: a capability the policy asks about (a screenshot, the clipboard, files ...), for whichever app it is about
+        let req_caps = crate::caps::caps_of_capability(req);
+        if !req_caps.is_empty() {
+            if let Some(w) = self.capability_ask_why(self.capability_app(req).as_deref(), &req_caps) { return Some(w); }
+        }
         let kind = approvals::capability_kind(req)?;
         if !self.judges().iter().any(|(_, p)| p.has_ask()) { return None; }
         for (who, p) in self.judges() {
@@ -2905,7 +3239,7 @@ impl<P: Platform> Engine<P> {
         }
         if let Capability::OpenResource { resource, app, .. } = req {
             // the app it is opened in (named, or the one the system would use), and the site an address is on
-            let opener = app.clone().or_else(|| self.platform.default_opener(resource));
+            let opener = app.clone().or_else(|| self.opener_of(resource));
             if let Some(a) = opener { if let Some(w) = self.ask_policy_why(&a, "") { return Some(w); } }
             let low = resource.trim().to_ascii_lowercase();
             if low.starts_with("http://") || low.starts_with("https://") {
@@ -3028,7 +3362,9 @@ impl<P: Platform> Engine<P> {
         if let Some(f) = front { t.hash_target = Some(format!("{}\x1dforeground\x1f{f}", t.hash_target.as_deref().unwrap_or(""))); }
         let hash = approvals::action_hash(&self.actor, app, dispatched, t.hash_target.as_deref());
         let ctx = approvals::Ctx { labels: &t.labels, secret: t.secret, healed_from, undoing: undo.is_some() };
-        let mut draft = Draft { summary: approvals::describe_for_person(app, aimed, &ctx), audit: crate::hub::describe(dispatched), why };
+        let mut caps = crate::caps::caps_of_action(dispatched);
+        if g.front.is_some() && !caps.contains(&Cap::Foreground) { caps.push(Cap::Foreground); }
+        let mut draft = Draft { summary: approvals::describe_for_person(app, aimed, &ctx), audit: crate::hub::describe(dispatched), why, caps };
         if let Some(f) = front {
             let f = self.visible_name(f);
             draft.summary = format!("{}; {} is not in front ({f} is), so it would be brought forward for this one action and the front handed back to {f} afterwards", draft.summary, approvals::app_words(app));
@@ -3100,7 +3436,7 @@ impl<P: Platform> Engine<P> {
             if !placeholder && self.host_approved(&host) { continue; }
             let key = if placeholder { format!("{host}\x1ftab {}\x1f{}", t.id, crate::sha256::hex(t.url.as_deref().unwrap_or("").as_bytes())) } else { host.clone() };
             let hash = approvals::host_hash(&self.actor, app, &key);
-            let draft = Draft { summary: format!("keep working in browser tab {} in {}: it is on {what}, which the policy asks about, and it was not approved when the tab got there (a page that was still loading, a redirect after the check, or a link)", t.id, approvals::app_words(app)), audit: format!("browser host {host}"), why };
+            let draft = Draft { summary: format!("keep working in browser tab {} in {}: it is on {what}, which the policy asks about, and it was not approved when the tab got there (a page that was still loading, a redirect after the check, or a link)", t.id, approvals::app_words(app)), audit: format!("browser host {host}"), why, caps: vec![Cap::Act] };
             self.resolve_ask(app, hash, None, draft, false)?;
             if !placeholder { self.approve_host(host); }
         }
@@ -3143,7 +3479,7 @@ impl<P: Platform> Engine<P> {
         let hash_tab = tab.as_ref().map(|d| d.as_ref().map_or("\0unknown tab".to_string(), |(t, _)| t.clone()));
         let shown_tab = tab.as_ref().and_then(|d| d.as_ref()).map(|(t, _)| t.as_str());
         let hash = approvals::capability_hash(&self.actor, req, hash_tab.as_deref());
-        let draft = Draft { summary: approvals::describe_capability_for_person(req, shown_tab), audit: req.describe(), why };
+        let draft = Draft { summary: approvals::describe_capability_for_person(req, shown_tab), audit: req.describe(), why, caps: crate::caps::caps_of_capability(req) };
         self.resolve_ask(req.app().unwrap_or(""), hash, presented, draft, shown_tab.is_some())?;
         // being in tabs on this host was approved: the guard does not ask again for it
         let host = match req {
@@ -3182,6 +3518,7 @@ impl<P: Platform> Engine<P> {
             summary: format!("keep browser tab {} in {}: it was sent to {} and went on to {landing}", t.id, approvals::app_words(app), crate::origin_for_log(url)),
             audit: format!("browser landing {}", crate::origin_for_log(landed)),
             why,
+            caps: vec![Cap::Act],
         };
         let r = self.resolve_ask(app, hash, presented, draft, false);
         match &r {
@@ -3234,8 +3571,8 @@ impl<P: Platform> Engine<P> {
 
     /// A launch has started an app that turns out to go by a name an `ask` rule holds, which could not be known before:
     /// it cannot be taken back, so it is not reported as done and approved. Everything the agent does in it from here on asks.
-    fn launch_ask_recheck(&mut self, app: &str) -> Result<(), ErrorCode> {
-        let Some(why) = self.ask_policy_why(app, "") else { return Ok(()) };
+    fn launch_ask_recheck(&mut self, app: &str, action: &Action) -> Result<(), ErrorCode> {
+        let Some(why) = self.ask_policy_why(app, "").or_else(|| self.capability_ask_why(Some(app), &crate::caps::caps_of_action(action)).map(|r| format!("the policy asks about: {r}"))) else { return Ok(()) };
         self.metrics.approval_refusals += 1;
         self.last_detail = Some(format!("{} was started, and it turned out to be an app that {why}: nothing has been approved for it. Every action in it from now on needs a person's approval first. Do not look for another way to use it", shown(app)));
         Err(ErrorCode::ApprovalDenied)
@@ -3316,10 +3653,11 @@ impl<P: Platform> Engine<P> {
     /// front to hand the front back to. `Some` is that app. A person using the keyboard or mouse is `user_active`: nothing
     /// is brought forward and nothing is sent.
     fn bring_forward_from(&mut self, app: &str, action: &Action) -> Result<Option<String>, ErrorCode> {
-        if self.foreground_rule == ForegroundRule::Block || self.platform.foreground(app, action) != crate::Foreground::NotInFront { return Ok(None); }
+        let rule = self.fg_rule(app);
+        if rule == ForegroundRule::Block || self.platform.foreground(app, action) != crate::Foreground::NotInFront { return Ok(None); }
         let Some(prev) = self.platform.frontmost() else { return Ok(None) };
         if !crate::idle_enough(self.platform.user_idle_secs()) {
-            self.last_detail = Some(format!("the person is using the keyboard or mouse, so {} was not brought forward (--foreground {}) and nothing was sent; try again in a moment", shown(app), self.foreground_rule));
+            self.last_detail = Some(format!("the person is using the keyboard or mouse, so {} was not brought forward (--foreground {rule}) and nothing was sent; try again in a moment", shown(app)));
             return Err(ErrorCode::UserActive);
         }
         Ok(Some(prev))
@@ -3328,7 +3666,7 @@ impl<P: Platform> Engine<P> {
     /// Bring `app` forward with the backend's own activate (what `activate_app` sends), and wait a little for it to be in
     /// front. A refusal says why in the detail; nothing has been sent to the app.
     fn bring_forward(&mut self, app: &str, action: &Action) -> Result<(), ErrorCode> {
-        let (r, detail) = bring_forward_via(self.foreground_rule, app, action, || self.platform.act(app, &Action::Activate).map(|_| ()), || self.platform.foreground(app, action));
+        let (r, detail) = bring_forward_via(self.fg_rule(app), app, action, || self.platform.act(app, &Action::Activate).map(|_| ()), || self.platform.foreground(app, action));
         if detail.is_some() { self.last_detail = detail; }
         r
     }
@@ -3394,6 +3732,15 @@ impl<P: Platform> Engine<P> {
     /// nothing will act until they resume, and the usual first question when "nothing works" is why.
     pub fn diagnostics_now(&mut self) -> Vec<Check> {
         let mut checks = self.platform.diagnostics();
+        // R4.1: what the policy is, when there is a file (or the policy is broken): its hash, version, capabilities and last reload
+        if self.policy_note.is_some() || self.policy.is_broken() {
+            let caps = self.policy.capability_rules().map_or_else(|| "every capability denied".to_string(), |c| c.summary());
+            let note = self.policy_note.clone().unwrap_or_else(|| "no policy file".into());
+            let detail = format!("{note}; capabilities: {caps}");
+            checks.push(if self.policy.is_broken() {
+                Check::new("policy", false, format!("{detail}; the policy is broken, so every app and capability is blocked until the file is fixed"))
+            } else { Check::new("policy", true, detail) });
+        }
         if self.is_stopped() {
             checks.push(Check::new("user stop", false, "stopped (Escape was pressed twice): actions are refused until `deskhand resume`; reads still work"));
         }
@@ -5818,3 +6165,22 @@ mod platform_call_tests {
     }
 }
 
+/// Where a path really is: its links followed (canonical) when it is there, and when it is not, the nearest folder above it that is
+/// there, followed, with the rest of the path as written. A missing leaf reads exactly as an existing one would (`/tmp/x` is
+/// `/private/tmp/x` on macOS either way). A path that cannot be made absolute stays as written.
+fn real_place(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if let Ok(c) = std::fs::canonicalize(p) { let c = c.to_string_lossy().into_owned(); if c.starts_with('/') { return c; } }
+    let mut rest: Vec<std::ffi::OsString> = vec![];
+    let mut at = p;
+    while let Some(parent) = at.parent() {
+        if let Some(name) = at.file_name() { rest.push(name.to_owned()); } else { break; }
+        if let Ok(mut c) = std::fs::canonicalize(parent) {
+            for n in rest.iter().rev() { c.push(n); }
+            let c = c.to_string_lossy().into_owned();
+            return if c.starts_with('/') { c } else { path.to_string() };
+        }
+        at = parent;
+    }
+    path.to_string()
+}

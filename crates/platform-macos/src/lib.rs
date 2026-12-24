@@ -1823,6 +1823,38 @@ fn default_opener_of(argument: &str) -> Option<String> {
     app.to_path()?.file_stem().map(|n| n.to_string_lossy().into_owned())
 }
 
+/// The app Launch Services opens files of `argument`'s kind with, from its extension alone (the file need not be there: Launch
+/// Services answers nothing for a URL of a missing file, error -10814): the extension's content type, then that type's default
+/// app. `None` for an address, a name without an extension, or a kind no app opens.
+#[cfg(target_os = "macos")]
+fn default_opener_for_type_of(argument: &str) -> Option<String> {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_foundation::url::CFURL;
+    use core_foundation_sys::base::CFTypeRef;
+    use core_foundation_sys::string::CFStringRef;
+    use core_foundation_sys::url::CFURLRef;
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn UTTypeCreatePreferredIdentifierForTag(tag_class: CFStringRef, tag: CFStringRef, conforming_to: CFStringRef) -> CFStringRef;
+        fn LSCopyDefaultApplicationURLForContentType(content_type: CFStringRef, role_mask: u32, error: *mut CFTypeRef) -> CFURLRef;
+    }
+    if !argument.starts_with('/') { return None; }
+    let ext = std::path::Path::new(argument).extension()?.to_str()?;
+    if ext.is_empty() || ext.len() > 64 { return None; }
+    let class = CFString::from_static_string("public.filename-extension"); // kUTTagClassFilenameExtension
+    let tag = CFString::new(ext);
+    // SAFETY: both strings outlive the call; a null `conforming_to` is allowed; the result is owned (create rule)
+    let uti = unsafe { UTTypeCreatePreferredIdentifierForTag(class.as_concrete_TypeRef(), tag.as_concrete_TypeRef(), std::ptr::null()) };
+    if uti.is_null() { return None; }
+    let uti = unsafe { CFString::wrap_under_create_rule(uti) };
+    // SAFETY: `uti` is a valid CFString for the call; kLSRolesAll is 0xFFFFFFFF; the error out-pointer may be null
+    let app = unsafe { LSCopyDefaultApplicationURLForContentType(uti.as_concrete_TypeRef(), 0xFFFF_FFFF, std::ptr::null_mut()) };
+    if app.is_null() { return None; }
+    let app = unsafe { CFURL::wrap_under_create_rule(app) };
+    app.to_path()?.file_stem().map(|n| n.to_string_lossy().into_owned())
+}
+
 /// `argument` as Core Foundation will read it as a URL: bytes it does not accept (non-ASCII, a space, a quote, `<`, `>`, a backslash, `^`,
 /// a backtick, `{`, `|`, `}`) written as `%XX`; a `%` already there stays. `open` is more lenient than Core Foundation, so an address it opens
 /// must not be one the lookup cannot read (the app that opens it would then be unknown).
@@ -3346,6 +3378,7 @@ impl Platform for MacPlatform {
     }
 
     fn default_opener(&self, argument: &str) -> Option<String> { default_opener_of(argument) }
+    fn default_opener_for_type(&self, argument: &str) -> Option<String> { default_opener_for_type_of(argument) }
     fn picker_page(&self, app: &str, picker_id: &str) -> deskhand_core::PickerPage { picker::page_of(app, picker_id) }
 
     fn own_name(&self, app: &str) -> Option<String> {
@@ -3424,6 +3457,24 @@ mod tests {
         for app in ["-g", "/Applications/Safari.app", "", "Sa\nfari"] {
             assert_eq!(open_resource("https://a.test/", Some(app), false).unwrap_err(), ErrorCode::InvalidInput, "{app:?}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missing_file_has_the_default_app_of_its_kind_as_an_existing_one_has() {
+        // Launch Services lookups only: nothing is opened. A missing file's URL has no default app (-10814); its kind does
+        let dir = std::env::temp_dir().join(format!("deskhand-opener-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = dir.join("there.txt");
+        std::fs::write(&there, "x").unwrap();
+        let missing = dir.join("missing.txt").display().to_string();
+        assert_eq!(default_opener_of(&missing), None, "the URL of a missing file has none");
+        let by_kind = default_opener_for_type_of(&missing);
+        assert!(by_kind.is_some(), "a .txt file has a default app");
+        assert_eq!(default_opener_of(&there.display().to_string()), by_kind, "the same app as for an existing file of that kind");
+        assert_eq!(default_opener_for_type_of("https://a.test/x.txt"), None, "an address is not a file");
+        assert_eq!(default_opener_for_type_of(&dir.join("no-extension").display().to_string()), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -100,11 +100,22 @@ pub enum Command {
     /// `leases list | take-back <app> [<window>] [--for SECS] | give-back <app> [<window>]`: who holds which app or window, and the person
     /// taking one back (R7.6). Needs a daemon.
     Leases { op: LeasesOp },
+    /// `policy explain <app|-> <capability|all>` / `policy check`: how the policy (flags and `--policy-file`) decides, offline (R4.1).
+    Policy { op: PolicyOp },
     Watch { app: String },
     Tree { app: String },
     Press { app: String, id: String },
     Append { app: String, target: Target, text: String },
     Help,
+}
+
+/// `deskhand policy ...` (R4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyOp {
+    /// Every step of the decision for one capability (`None`: all seven) of one app (`None`, written `-`: no app, the clipboard).
+    Explain { app: Option<String>, cap: Option<deskhand_core::Cap> },
+    /// Load the policy (fail closed on any error) and print its hash, version and rules.
+    Check,
 }
 
 /// `replay --speed`: a number above 0 (checked when parsed, so never NaN and `Eq` holds).
@@ -246,6 +257,17 @@ pub struct Cli {
     pub approver_auth: bool,
     /// `mcp` / `daemon`: a policy file was given (already merged into `allow`, `deny`, `ask` and `risky`).
     pub policy_file: Option<String>,
+    // ---- R4.1 policy v2 and hot reload ----
+    /// The rules from the flags alone, before the policy file: what a reload of the file is merged with.
+    pub policy_flags: deskhand_core::PolicyFlags,
+    /// The capability matrix (from the policy file; there is no flag for it).
+    pub capabilities: deskhand_core::CapRules,
+    /// The policy file's version (0: none) and `sha256:` hash, as read at startup.
+    pub policy_version: u32,
+    pub policy_hash: Option<String>,
+    /// `--no-policy-reload`: read the policy file once at startup, as before R4.1, and never again.
+    pub no_policy_reload: bool,
+    // ---- end R4.1 ----
     /// `approvals approve`: do not ask for a yes first (what a script that is not a terminal has to say).
     pub yes: bool,
     // ---- end r4.2 approvals ----
@@ -336,7 +358,13 @@ impl Cli {
 
     /// Whether anything here can park an action for approval: an `ask` rule, `--risky ask` or `--foreground ask`.
     pub fn policy_has_ask(&self) -> bool {
-        !self.ask.is_empty() || self.risky == deskhand_core::RiskyMode::Ask || self.foreground == deskhand_core::ForegroundRule::Ask
+        !self.ask.is_empty() || self.risky == deskhand_core::RiskyMode::Ask || self.foreground == deskhand_core::ForegroundRule::Ask || self.capabilities.has_ask()
+    }
+
+    /// What `doctor` says about the policy file read at startup (`None`: no file).
+    pub fn policy_note(&self) -> Option<String> {
+        let path = self.policy_file.as_deref()?;
+        Some(format!("policy file {} {} (version {}), {}", deskhand_core::policy_file_name(std::path::Path::new(path)), self.policy_hash.as_deref().unwrap_or("?"), self.policy_version, if self.no_policy_reload { "read once (--no-policy-reload)" } else { "watched for changes" }))
     }
 }
 
@@ -380,6 +408,7 @@ USAGE:
   deskhand doctor [--fix]
   deskhand resume (--daemon | --socket <path>)
   deskhand approvals (list | approve <id> [--yes] | deny <id> | --watch) (--daemon | --socket <path>) [--json] [--count N] [--for SECONDS]
+  deskhand policy (explain <app|-> <capability|all> | check) [--policy-file p] [--allow ..] [--deny ..] [--ask ..] [--json]
   deskhand tree <app> [--json]
   deskhand watch <app> [--kinds k1,k2] [--count N] [--for SECONDS] [--json]
   deskhand press <app> <element-id>
@@ -413,8 +442,11 @@ OPTIONS:
                    approves (`approval_required` first; one approval, one use). Never while the person is using the keyboard
                    or mouse; the allow and deny lists, the stop key, budgets and --risky still apply. A client of a daemon
                    cannot set it: pass it to `deskhand daemon`.
-  --policy-file p  `mcp`/`daemon`: a JSON object with allow, deny, ask (apps, sites, actions, risky) and foreground, merged with the flags
-                   above. Anything it does not understand makes the command refuse to start (see docs/trust.md)
+  --policy-file p  `mcp`/`daemon`/`policy`: a JSON object with allow, deny, ask (apps, sites, actions, risky), foreground and (version 2)
+                   capabilities, merged with the flags above. Anything it does not understand makes the command refuse to start.
+                   Watched while running: an edit is applied without a restart, and an edit that is not valid blocks everything
+                   until it is fixed (see docs/policy.md). It must be writable by its owner only
+  --no-policy-reload `mcp`/`daemon`: read --policy-file once at startup and never again (changes need a restart)
   --approver m     `daemon`: who decides an `ask`. socket (default): any connection with no session, e.g. `deskhand approvals approve`.
                    prompt: the daemon shows a dialog on screen (macOS) and a decision sent over the socket is refused
                    auth: the same, but the person proves who they are with Touch ID or the account password (macOS): a program cannot click through that
@@ -546,6 +578,9 @@ fn list(v: &str) -> Vec<String> {
     v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
+/// How an error about a watched policy file begins: `main` prints it alone, without the usage text (the command line was fine).
+pub const POLICY_FILE_REFUSED: &str = "the policy file cannot be used: ";
+
 pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut json = false;
     let mut metrics = false;
@@ -613,6 +648,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut policy_file: Option<String> = None;
     let mut watch_flag = false;
     let mut yes = false;
+    let mut no_policy_reload = false;
     // ---- end r4.2 approvals ----
     let mut params: Vec<(String, String)> = vec![];
     let mut trust_project_recipes = false;
@@ -686,6 +722,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             }
             "--watch" => watch_flag = true,
             "--yes" => yes = true,
+            "--no-policy-reload" => no_policy_reload = true,
             // ---- end r4.2 approvals ----
             "--max-actions-per-minute" => budgets.actions_per_minute = Some(positive(it.next(), "--max-actions-per-minute")?),
             "--max-read-bytes-per-minute" => budgets.read_bytes_per_minute = Some(positive(it.next(), "--max-read-bytes-per-minute")?),
@@ -892,6 +929,22 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             };
             Command::Leases { op }
         }
+        Some("policy") => {
+            let usage = "deskhand policy (explain <app|-> <capability|all> | check) [--policy-file p] [--allow ..] [--deny ..] [--ask ..] [--json]";
+            let op = match pos.get(1).map(String::as_str) {
+                Some("explain") if pos.len() == 4 => {
+                    let app = (pos[2] != "-").then(|| pos[2].clone());
+                    let cap = match pos[3].as_str() {
+                        "all" => None,
+                        c => Some(deskhand_core::Cap::parse(c).ok_or_else(|| format!("{c:?} is not a capability (use {} or all)", deskhand_core::CAPS.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")))?),
+                    };
+                    PolicyOp::Explain { app, cap }
+                }
+                Some("check") if pos.len() == 2 => PolicyOp::Check,
+                _ => return Err(format!("usage: {usage}")),
+            };
+            Command::Policy { op }
+        }
         Some("watch") => { need(2, "deskhand watch <app> [--kinds ..] [--count N] [--for SECONDS]")?; Command::Watch { app: pos[1].clone() } }
         Some("tree") => { need(2, "deskhand tree <app> [--json] [--full]")?; Command::Tree { app: pos[1].clone() } }
         Some("press") => {
@@ -981,7 +1034,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) && !(out.is_some() && !include_text && (from_trace || is_record || renders)) {
         return Err("--out and --include-text only apply to `view` (and --out to `leaderboard render`)".into());
     }
-    if clipboard != deskhand_core::ClipboardMode::Off && !command.acts() {
+    if clipboard != deskhand_core::ClipboardMode::Off && !command.acts() && !matches!(command, Command::Policy { .. }) {
         return Err("--clipboard only applies to `mcp`, `daemon` and `recipe run`".into());
     }
     // ---- r4.5 secrets ----
@@ -1063,40 +1116,44 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if approver_prompt && command != Command::Daemon {
         return Err("--approver prompt and --approver auth only apply to `daemon`".into());
     }
-    if foreground.is_some() && !matches!(command, Command::Mcp | Command::Daemon) {
+    if foreground.is_some() && !matches!(command, Command::Mcp | Command::Daemon | Command::Policy { .. }) {
         return Err("--foreground only applies to `mcp` and `daemon`".into());
     }
     // a client of a daemon acts under the daemon's rule: a flag here would be ignored, and the person would believe it was on
     if foreground.is_some() && (daemon || socket.is_some()) && command != Command::Daemon {
         return Err("--foreground is set by the daemon: pass it to `deskhand daemon`, not to a client of it".into());
     }
-    if (!ask.is_empty() || approval_ttl_ms.is_some() || policy_file.is_some()) && !matches!(command, Command::Mcp | Command::Daemon) {
-        return Err("--ask, --ask-sites, --ask-actions, --approval-ttl and --policy-file only apply to `mcp` and `daemon`".into());
+    if (!ask.is_empty() || policy_file.is_some()) && !matches!(command, Command::Mcp | Command::Daemon | Command::Policy { .. }) {
+        return Err("--ask, --ask-sites, --ask-actions and --policy-file only apply to `mcp`, `daemon` and `policy`".into());
+    }
+    if approval_ttl_ms.is_some() && !matches!(command, Command::Mcp | Command::Daemon) {
+        return Err("--approval-ttl only applies to `mcp` and `daemon`".into());
+    }
+    if no_policy_reload && !(policy_file.is_some() && matches!(command, Command::Mcp | Command::Daemon)) {
+        return Err("--no-policy-reload only applies to `mcp` and `daemon` with --policy-file".into());
+    }
+    if matches!(command, Command::Policy { op: PolicyOp::Check }) && policy_file.is_none() {
+        return Err("`policy check` checks a policy file: give --policy-file <path>".into());
     }
     // the policy file is read now, so a file that cannot be understood stops the command before anything starts
-    // (fail closed: never "no rules")
+    // (fail closed: never "no rules"). The merge is the core's, the one every reload of the file goes through too (R4.1).
+    // an --allow or --deny entry that can match no app (`App#0412`) is refused, as it is in a policy file
+    if let Some(a) = &allow { deskhand_core::check_app_entries("--allow", a)?; }
+    deskhand_core::check_app_entries("--deny", &deny)?;
+    let policy_flags = deskhand_core::PolicyFlags { allow: allow.clone(), deny: deny.clone(), ask: ask.clone(), risky, foreground };
+    let (mut capabilities, mut policy_version, mut policy_hash) = (deskhand_core::CapRules::default(), 0, None);
     if let Some(path) = &policy_file {
-        use std::io::Read;
-        let f = std::fs::File::open(path).map_err(|e| format!("cannot read the policy file {path}: {e}"))?;
-        let mut bytes = Vec::new();
-        f.take(deskhand_core::MAX_POLICY_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("cannot read the policy file {path}: {e}"))?;
-        if bytes.len() > deskhand_core::MAX_POLICY_BYTES {
-            return Err(format!("{path}: policy file is too large (the limit is {} bytes)", deskhand_core::MAX_POLICY_BYTES));
-        }
-        let text = String::from_utf8(bytes).map_err(|_| format!("{path}: policy file is not valid UTF-8"))?;
-        let f = deskhand_core::PolicyFile::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-        // both given: the stricter of the two for an allow-list (an app must be on both), everything for deny and ask
-        allow = match (allow.take(), f.allow) {
-            (Some(a), Some(b)) => Some(a.into_iter().filter(|x| b.contains(x)).collect()),
-            (a, b) => a.or(b),
+        // --no-policy-reload reads it exactly as before hot reload; a watched file must also be the user's alone (R4.1), and
+        // why it is refused is said on its own, without the usage text
+        let (hash, eff) = if no_policy_reload {
+            deskhand_core::read_policy_once(std::path::Path::new(path), &policy_flags)?
+        } else {
+            let (reloader, eff) = deskhand_core::PolicyReloader::start(path, policy_flags.clone()).map_err(|e| format!("{POLICY_FILE_REFUSED}{e}"))?;
+            (reloader.hash().to_string(), eff)
         };
-        deny.extend(f.deny);
-        ask = ask.merged(f.ask);
-        if f.risky_ask && risky == deskhand_core::RiskyMode::Allow { risky = deskhand_core::RiskyMode::Ask; }
-        // both given: the stricter of the two (block, then ask, then allow)
-        foreground = match (foreground, f.foreground) { (Some(a), Some(b)) => Some(a.stricter(b)), (a, b) => a.or(b) };
+        policy_hash = Some(hash);
+        (allow, deny, ask, risky, capabilities, policy_version) = (eff.allow, eff.deny, eff.ask, eff.risky, eff.caps, eff.version);
+        foreground = Some(eff.foreground);
     }
     ask = ask.validated().map_err(|e| format!("--ask-actions / ask: {e}"))?;
     // ---- end r4.2 approvals ----
@@ -1149,7 +1206,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if evalopts.real_apps && evalopts.llm {
         return Err("--real-apps and --llm are two suites: run them one at a time".into());
     }
-    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
+    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, policy_flags, capabilities, policy_version, policy_hash, no_policy_reload, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1378,6 +1435,36 @@ mod tests {
         assert!(p("daemon --policy-file /definitely/not/here.json").unwrap_err().contains("cannot read"));
         assert!(p(&format!("daemon --policy-file {good} --policy-file {good}")).is_err());
         assert!(p(&format!("doctor --policy-file {good}")).is_err() && p(&format!("tree X --daemon --policy-file {good}")).is_err());
+    }
+
+    #[test]
+    fn an_allow_or_deny_flag_that_can_match_no_app_is_refused() {
+        // mutation check: drop the --allow/--deny check in `parse` and `daemon --deny App#0412` starts denying nothing
+        for bad in ["daemon --deny App#0412", "mcp --allow Mail,App#0412", "daemon --deny App#4294967296", "mcp --deny App#0"] {
+            let e = p(bad).unwrap_err();
+            assert!(e.contains("matches no app") && (e.starts_with("--deny") || e.starts_with("--allow")), "{bad}: {e}");
+        }
+        assert!(p("daemon --deny App#0412").unwrap_err().contains("App#412"), "says how to write it");
+        assert!(p("daemon --deny App#412").is_ok() && p("mcp --allow C#,Mail").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_watched_policy_file_must_be_the_users_alone_and_no_policy_reload_reads_it_as_before() {
+        // mutation check: read the file with PolicyReloader::start under --no-policy-reload too, and the 0664 file fails there
+        use std::os::unix::fs::PermissionsExt;
+        let f = policy_file("shared", r#"{"deny":["Mail"]}"#);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let e = p(&format!("daemon --policy-file {f}")).unwrap_err();
+        assert!(e.starts_with(POLICY_FILE_REFUSED) && e.contains("other users"), "a watched file: refused, said on its own: {e}");
+        let c = p(&format!("daemon --policy-file {f} --no-policy-reload")).unwrap();
+        assert_eq!(c.deny, ["Mail"], "read once: the old behaviour, no permission check");
+        assert!(c.policy_hash.as_deref().is_some_and(|h| h.starts_with("sha256:")));
+        // a file that does not parse is the old error either way, and is not a watched-file refusal with --no-policy-reload
+        let bad = policy_file("shared-bad", r#"{"deney":["Mail"]}"#);
+        let e = p(&format!("mcp --policy-file {bad} --no-policy-reload")).unwrap_err();
+        assert!(e.starts_with(&bad) && !e.starts_with(POLICY_FILE_REFUSED), "{e}");
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]
