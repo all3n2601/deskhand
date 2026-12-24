@@ -2186,6 +2186,10 @@ impl<P: Platform> Engine<P> {
                 o.focus_stolen = stolen;
                 if !notes.is_empty() {
                     o.summary = format!("{} [focus: {}]", o.summary, notes.join("; "));
+                } else if let (true, Some(b), Some(a)) = (stolen && !wants_front && bring.is_none(), &before, &after) {
+                    // seen by comparing the front before and after, with no sampled event to say when: name it and, where the delivery
+                    // rules deskhand out, say whose doing it was
+                    o.summary = format!("{} [focus: {} came to the front while the action ran (it had been {}){}]", o.summary, self.visible_name(a), self.visible_name(b), steal_cause(o.delivery.as_deref(), action));
                 }
                 if let Some(old) = healed_from {
                     o.summary = format!("{} (healed from {old})", o.summary);
@@ -3708,6 +3712,19 @@ impl<P: Platform> Engine<P> {
 }
 // ---- end foreground rule ----
 
+/// What to add to the note of a steal the action's own call caused, by how the action was delivered: an accessibility call (a pattern
+/// or an AX action) sends no key, no pointer event and no focus request, so if the app came forward during it, the app (or the
+/// accessibility provider in it) did that by itself. Empty for a delivery that could have caused it (keys, the pointer, the OS) or
+/// one nobody named.
+fn steal_cause(delivery: Option<&str>, action: &Action) -> &'static str {
+    match (delivery, action) {
+        // a focus request is what it asks for: its delivery is an accessibility call, but deskhand did send a focus request
+        (_, Action::Perform(_, crate::Verb::Focus)) => "",
+        (Some("ax"), _) => "; this was an accessibility call: deskhand sent no focus request, key or pointer event, so the app (or the accessibility provider in it) brought its window forward itself",
+        _ => "",
+    }
+}
+
 
 impl<P: Platform> Api for Engine<P> {
     fn plan(&mut self, app: &str, action: &Action) -> Result<Plan, ErrorCode> { Engine::plan(self, app, action) }
@@ -4465,6 +4482,46 @@ mod tests {
         assert_eq!(o.after.as_deref(), Some("hello"));
         assert_eq!(e.metrics.focus_steals, 0);
         assert_eq!(e.tree("TextEdit").unwrap().find_by_id("0.1").unwrap().value.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_steal_during_an_accessibility_call_is_named_and_says_it_was_the_app_not_a_key_or_a_focus_request() {
+        let mut p = FakePlatform::new("TextEdit");
+        p.steal_focus = true;
+        p.steal_focus_to = Some("Notes".into());
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        let o = e.act("TextEdit", &Action::TypeText("x".into())).unwrap();
+        assert!(o.focus_stolen);
+        assert!(o.summary.contains("[focus: Notes came to the front while the action ran"), "{}", o.summary);
+        assert!(o.summary.contains("accessibility call") && o.summary.contains("no focus request, key or pointer event"), "{}", o.summary);
+        // not for an app the actor may not see: the name is hidden like every other note's
+        let mut p = FakePlatform::new("TextEdit");
+        p.steal_focus = true;
+        p.steal_focus_to = Some("Secret".into());
+        let mut e = Engine::new(p, Policy::deny(vec!["Secret".into()]));
+        let o = e.act("TextEdit", &Action::TypeText("x".into())).unwrap();
+        assert!(o.summary.contains("another app came to the front while the action ran") && !o.summary.contains("Secret"), "{}", o.summary);
+    }
+
+    #[test]
+    fn a_steal_by_a_key_event_is_not_blamed_on_the_app() {
+        // the note is only for an action that sent nothing the app could have reacted to by itself
+        let press = Action::Click(ElementId("0.0".into()));
+        assert!(steal_cause(Some("event"), &press).is_empty() && steal_cause(Some("os"), &press).is_empty() && steal_cause(None, &press).is_empty());
+        assert!(!steal_cause(Some("ax"), &press).is_empty());
+    }
+
+    #[test]
+    fn a_focus_that_brought_the_app_forward_is_not_blamed_on_the_app() {
+        // a focus verb is delivered as an accessibility call, but it IS a focus request: the cause must not say none was sent
+        let focus = Action::Perform(ElementId("0.1".into()), crate::Verb::Focus);
+        assert!(steal_cause(Some("ax"), &focus).is_empty());
+        let mut p = FakePlatform::new("TextEdit");
+        p.steal_focus = true;
+        p.steal_focus_to = Some("Notes".into());
+        let mut e = Engine::new(p, Policy::deny(vec![]));
+        let o = e.act("TextEdit", &focus).unwrap();
+        assert!(o.summary.contains("Notes came to the front while the action ran") && !o.summary.contains("no focus request"), "{}", o.summary);
     }
 
     #[test]

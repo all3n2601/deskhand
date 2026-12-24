@@ -220,6 +220,49 @@ pub fn splice_utf16(old: &str, at: usize, len: usize, ins: &str) -> Option<Strin
     Some(format!("{head}{ins}{tail}"))
 }
 
+/// Whether a window class is a classic Win32 edit control that takes text messages: the system `Edit` and WinForms' name for it
+/// (`WindowsForms10.EDIT.app.0.<hash>`). **Not a rich edit** (`RichEdit20W`, `RICHEDIT50W`, ...): its `WM_SETTEXT` and
+/// `EM_REPLACESEL` read RTF, so text that starts `{\rtf` could carry an embedded object or a hyperlink field; it goes through the
+/// pattern. Anything else (a WPF or XAML control, a browser field, a custom class) is written through its UI Automation pattern.
+pub fn quiet_edit_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c == "edit" || c.strip_prefix("windowsforms10.").is_some_and(|rest| rest.starts_with("edit."))
+}
+
+/// Edit control style bits and the disabled window style, as `GetWindowLongPtrW(hwnd, GWL_STYLE)` reports them.
+pub const ES_PASSWORD: u32 = 0x20;
+pub const ES_READONLY: u32 = 0x800;
+pub const WS_DISABLED: u32 = 0x0800_0000;
+
+/// Whether a window message may replace text in an edit control with this style: never a password, never a read-only one (a message
+/// writes where the pattern refuses), never a disabled one, and never one whose window or any ancestor window up to the top-level
+/// window is disabled (`enabled_chain`: the owner of an open modal dialog, a disabled panel), nor text with a NUL (it would cut the
+/// string short at the control).
+pub fn quiet_edit_allowed(style: u32, text: &str, enabled_chain: bool) -> bool {
+    enabled_chain && style & (ES_PASSWORD | ES_READONLY | WS_DISABLED) == 0 && !text.contains('\0')
+}
+
+/// Whether replacing `len` UTF-16 units from `start` (`None`: to the end) of an edit holding `current` units with `new` units stays
+/// within the control's text limit (`EM_GETLIMITTEXT`). `WM_SETTEXT` ignores the limit; `EM_REPLACESEL` obeys it and may cut the
+/// text, and with the old text selected that would lose it, so a write that does not fit goes through the pattern instead.
+pub fn fits_edit_limit(current: usize, start: usize, len: Option<usize>, new: usize, limit: usize) -> bool {
+    let replaced = len.unwrap_or_else(|| current.saturating_sub(start));
+    let Some(end) = start.checked_add(replaced) else { return false };
+    if end > current { return false; }
+    current - replaced + new <= limit
+}
+
+/// Whether a click message may be posted to a button with this style: not a disabled one, nor one in a disabled window or panel.
+pub fn quiet_click_allowed(style: u32, enabled_chain: bool) -> bool {
+    enabled_chain && style & WS_DISABLED == 0
+}
+
+/// Whether a window class is a classic Win32 button that takes `BM_CLICK`: `Button` and WinForms' `WindowsForms10.BUTTON.app...`.
+pub fn quiet_button_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c == "button" || c.strip_prefix("windowsforms10.").is_some_and(|rest| rest.starts_with("button."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +449,60 @@ mod tests {
         assert_eq!(splice_utf16("a\u{1F600}b", 2, 0, "-"), None, "inside the emoji");
         assert_eq!(splice_utf16("abc", 2, 5, "x"), None, "past the end");
         assert_eq!(splice_utf16("", 0, 0, "hi").as_deref(), Some("hi"));
+    }
+    #[test]
+    fn the_classes_that_take_a_text_message_are_the_classic_edits_and_nothing_else() {
+        for c in ["Edit", "EDIT", "WindowsForms10.EDIT.app.0.34f5582_r6_ad1"] {
+            assert!(quiet_edit_class(c), "{c}");
+        }
+        for c in ["", "Button", "ComboBox", "Static", "Chrome_RenderWidgetHostHWND", "Windows.UI.Core.CoreWindow", "WindowsForms10.BUTTON.app.0.1", "WindowsForms10.Window.8.app.0.1", "Editor", "WindowsForms10.EDITOR.app.0.1", "SysTreeView32"] {
+            assert!(!quiet_edit_class(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_classes_that_take_a_click_message_are_the_classic_buttons_and_nothing_else() {
+        for c in ["Button", "BUTTON", "WindowsForms10.BUTTON.app.0.34f5582_r6_ad1"] {
+            assert!(quiet_button_class(c), "{c}");
+        }
+        for c in ["", "Edit", "ButtonBar", "WindowsForms10.EDIT.app.0.1", "WindowsForms10.Window.8.app.0.1", "Windows.UI.Core.CoreWindow", "Chrome_WidgetWin_1"] {
+            assert!(!quiet_button_class(c), "{c}");
+        }
+    }
+    #[test]
+    fn a_message_never_goes_to_a_password_a_read_only_or_a_disabled_edit_or_into_a_disabled_window() {
+        assert!(quiet_edit_allowed(0, "text", true));
+        assert!(quiet_edit_allowed(0x4 | 0x100, "text", true), "other style bits do not matter");
+        assert!(!quiet_edit_allowed(ES_PASSWORD, "text", true), "a password");
+        assert!(!quiet_edit_allowed(ES_READONLY, "text", true), "read-only");
+        assert!(!quiet_edit_allowed(WS_DISABLED, "text", true), "the control itself is disabled");
+        assert!(!quiet_edit_allowed(0, "text", false), "a window or panel above it is disabled (an open modal dialog's owner)");
+        assert!(!quiet_edit_allowed(0, "a\0b", true), "a NUL would cut the text short");
+        assert!(quiet_edit_allowed(0, "", true), "an empty text is fine");
+        assert!(quiet_click_allowed(0, true));
+        assert!(!quiet_click_allowed(WS_DISABLED, true), "a disabled button");
+        assert!(!quiet_click_allowed(0, false), "a button under a disabled window or panel");
+    }
+
+    #[test]
+    fn a_rich_edit_never_takes_the_message_because_its_text_message_reads_rtf() {
+        for c in ["RichEdit20W", "RichEdit20A", "RICHEDIT50W", "RichEditD2DPT", "WindowsForms10.RichEdit20W.app.0.34f5582_r6_ad1", "WindowsForms10.RICHEDIT50W.app.0.1"] {
+            assert!(!quiet_edit_class(c), "{c}");
+        }
+    }
+    #[test]
+    fn a_write_that_would_pass_the_edit_limit_is_not_made_by_message() {
+        // whole text replaced: only the new text counts
+        assert!(fits_edit_limit(4, 0, None, 10, 10));
+        assert!(!fits_edit_limit(4, 0, None, 11, 10));
+        // an append (nothing replaced at the end): old plus new
+        assert!(fits_edit_limit(4, 4, Some(0), 6, 10));
+        assert!(!fits_edit_limit(4, 4, Some(0), 7, 10));
+        // a selection replaced in the middle: the selection goes
+        assert!(fits_edit_limit(8, 2, Some(3), 5, 10));
+        assert!(!fits_edit_limit(8, 2, Some(3), 6, 10));
+        // a range past the end is not trusted
+        assert!(!fits_edit_limit(4, 9, Some(0), 1, 100));
+        assert!(!fits_edit_limit(4, 2, Some(5), 1, 100));
     }
 }

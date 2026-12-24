@@ -15,7 +15,7 @@ mod live {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use windows::core::{implement, Interface, BSTR, Ref};
-    use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, SAFEARRAY,
     };
@@ -44,16 +44,47 @@ mod live {
     };
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
+        GetLastInputInfo, IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        GetWindow, MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GUITHREADINFO, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
+        GetAncestor, GetClassNameW, GetParent, GetWindow, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, SendMessageTimeoutW, GA_ROOT, SMTO_ABORTIFHUNG, SMTO_BLOCK, BM_CLICK, SetForegroundWindow, SetWindowPos, ShowWindow, GUITHREADINFO, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_VALUECHANGE, GWL_STYLE, MSG, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
     };
 
     const ES_MULTILINE: isize = 0x4;
+    const EM_SETSEL: u32 = 0x00B1;
+    const EM_REPLACESEL: u32 = 0x00C2;
+    const EM_GETLIMITTEXT: u32 = 0x00D5;
+    const WM_GETTEXTLENGTH: u32 = 0x000E;
+
+    /// Whether the element and its window and every window above it, up to the top-level one, are enabled. A control in a disabled
+    /// panel, or in the owner of an open modal dialog, still reports its own window enabled; a message would write into it where
+    /// a person could not.
+    fn enabled_chain(el: &IUIAutomationElement, hwnd: HWND) -> bool {
+        if !unsafe { el.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool()) { return false; }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let mut h = hwnd;
+        loop {
+            if !unsafe { IsWindowEnabled(h) }.as_bool() { return false; }
+            if h == root { return true; }
+            match unsafe { GetParent(h) } {
+                Ok(p) if !p.is_invalid() => h = p,
+                _ => return true,
+            }
+        }
+    }
+
+    /// The window of a UI Automation element that is one of the classic Win32 controls `accept` names by class, or `Unsupported`.
+    fn classic_window(el: &IUIAutomationElement, accept: fn(&str) -> bool) -> Result<HWND, ErrorCode> {
+        let hwnd = unsafe { el.CurrentNativeWindowHandle() }.map_err(|_| ErrorCode::Unsupported)?;
+        if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() { return Err(ErrorCode::Unsupported); }
+        let mut class = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) };
+        if n <= 0 || !accept(&String::from_utf16_lossy(&class[..n as usize])) { return Err(ErrorCode::Unsupported); }
+        Ok(hwnd)
+    }
 
     fn ensure_com() {
         std::thread_local! {
@@ -830,6 +861,49 @@ mod live {
             unsafe { pattern.SetValue(&value) }.map_err(unavailable)
         }
 
+        // NOT verified in CI (it needs another app in front of a classic control): checked on a real desktop, see
+        // docs/manual-tests.md "Manual checks: background focus".
+        //
+        // Two messages, `EM_SETSEL` then `EM_REPLACESEL`, each sent with a two second limit so a hung app cannot hold the caller (a
+        // hung app is skipped at once by `SMTO_ABORTIFHUNG`). Accepted risk: a message that timed out can still arrive late, after the
+        // caller has fallen back to the pattern, so a slow (not hung) window may take the text twice; the caller reads the value back
+        // and answers `verify_failed` for a value it did not ask for, rather than claim it. Not made under the hub lock for a press,
+        // a value write or an append (`uses_front` is false for them: they run on their own app's lane); typing at the caret uses the
+        // front lane, so a hung window can hold the other front users for up to four seconds.
+        fn replace_text_quiet(&self, el: &El, start: usize, len: Option<usize>, text: &str) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let hwnd = classic_window(&el, crate::input::quiet_edit_class)?;
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+            if !crate::input::quiet_edit_allowed(style, text, enabled_chain(&el, hwnd)) {
+                return Err(ErrorCode::Unsupported); // a message would write where the pattern refuses (or into a password)
+            }
+            // `EM_REPLACESEL` obeys the edit's text limit (and cuts the text, with the old text selected: lost); `WM_SETTEXT`, which the
+            // pattern's proxy sends, does not. A write that would not fit goes through the pattern.
+            let mut current = 0usize;
+            let mut limit = 0usize;
+            let sent = unsafe { SendMessageTimeoutW(hwnd, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut current)) };
+            let asked = unsafe { SendMessageTimeoutW(hwnd, EM_GETLIMITTEXT, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut limit)) };
+            if sent.0 == 0 || asked.0 == 0 || limit == 0 { return Err(ErrorCode::Unsupported); }
+            if !crate::input::fits_edit_limit(current, start, len, text.encode_utf16().count(), limit) { return Err(ErrorCode::Unsupported); }
+            let end = match len { Some(l) => LPARAM((start + l) as isize), None => LPARAM(-1) };
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut result = 0usize;
+            let select = unsafe { SendMessageTimeoutW(hwnd, EM_SETSEL, WPARAM(start), end, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut result)) };
+            if select.0 == 0 { return Err(ErrorCode::Unavailable); }
+            // wParam TRUE: the edit stays undoable, and the caret ends after the text
+            let replace = unsafe { SendMessageTimeoutW(hwnd, EM_REPLACESEL, WPARAM(1), LPARAM(wide.as_ptr() as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut result)) };
+            if replace.0 == 0 { Err(ErrorCode::Unavailable) } else { Ok(()) }
+        }
+
+        fn click_quiet(&self, el: &El) -> Result<(), ErrorCode> {
+            let el = self.element(el).ok_or(ErrorCode::NotFound)?;
+            let hwnd = classic_window(&el, crate::input::quiet_button_class)?;
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+            if !crate::input::quiet_click_allowed(style, enabled_chain(&el, hwnd)) { return Err(ErrorCode::Unsupported); }
+            // posted, not sent: a click handler that opens a dialog must not hold this call
+            unsafe { PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) }.map_err(|_| ErrorCode::Unavailable)
+        }
+
         fn can_invoke(&self, el: &El) -> bool {
             let Some(el) = self.element(el) else { return false };
             unsafe {
@@ -1473,6 +1547,8 @@ mod live {
         fn value(&self, el: &El) -> Option<String> { self.bus().ok()?.value(el) }
         fn can_value(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.can_value(el)) }
         fn set_value(&self, el: &El, text: &str) -> Result<(), ErrorCode> { self.bus()?.set_value(el, text) }
+        fn replace_text_quiet(&self, el: &El, start: usize, len: Option<usize>, text: &str) -> Result<(), ErrorCode> { self.bus()?.replace_text_quiet(el, start, len, text) }
+        fn click_quiet(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.click_quiet(el) }
         fn can_invoke(&self, el: &El) -> bool { self.bus().ok().is_some_and(|b| b.can_invoke(el)) }
         fn invoke(&self, el: &El) -> Result<(), ErrorCode> { self.bus()?.invoke(el) }
         fn foreground(&self) -> Option<String> { self.bus().ok()?.foreground() }

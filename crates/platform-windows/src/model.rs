@@ -96,6 +96,21 @@ pub trait Uia: Send + Sync {
     fn can_value(&self, el: &El) -> bool;
     /// Replace the whole value. `ValuePattern.SetValue` does not insert.
     fn set_value(&self, el: &El, text: &str) -> Result<(), ErrorCode>;
+    /// Replace `len` UTF-16 units from `start` (`None`: to the end of the text) of a classic Win32 edit control with `text`, by window
+    /// messages (`EM_SETSEL`, then `EM_REPLACESEL`) instead of the pattern. For such a control (a plain `Edit`, a WinForms text box)
+    /// UI Automation's own proxy brings the control's window forward when it is asked to write (seen live, R5.2), which a background
+    /// action must not do; a message to the window reaches it where it is. The caret ends after the inserted text (unlike
+    /// `WM_SETTEXT`, which puts it back at the start; a message write also moves or clears the person's own selection in the edit) and the app's own undo keeps the edit. `Unsupported` for anything that is not
+    /// such a control (a rich edit is not: it would read RTF), and for one that is read-only, a password, disabled or in a disabled
+    /// window (`input::quiet_edit_allowed`); `Unavailable` when the window did not take the messages (a hung app, a higher integrity
+    /// level). The caller falls back to `set_value` for either.
+    fn replace_text_quiet(&self, _el: &El, _start: usize, _len: Option<usize>, _text: &str) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+    /// Press a classic Win32 button by posting it `BM_CLICK`, for the same reason: UI Automation's `Invoke` on such a button
+    /// brings its window forward. Posted, not sent, so a click handler that opens a dialog does not hold the caller, and it is
+    /// not known whether the button took it. Reached only through `Click`, which needs `can_invoke`: if the proxy exposes Invoke for a check box or
+    /// a radio button, `BM_CLICK` is its own click (it toggles or selects), as `Toggle` or `Select` would have, but the press then
+    /// loses the Toggle state read-back. Same `Unsupported` and `Unavailable` as `replace_text_quiet`.
+    fn click_quiet(&self, _el: &El) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
     fn can_invoke(&self, el: &El) -> bool;
     fn invoke(&self, el: &El) -> Result<(), ErrorCode>;
     /// Process name (without `.exe`) of the foreground window, if we can tell.
@@ -745,8 +760,12 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                 if !self.uia.can_invoke(&el) {
                     return Err(ErrorCode::Unsupported);
                 }
+                // a classic Win32 button is pressed by message: Invoke would bring its window forward (see `Uia::click_quiet`)
+                if self.uia.click_quiet(&el).is_ok() {
+                    return Ok(Outcome::new(format!("pressed {id}; effect not read back"), false).with_delivery("message"));
+                }
                 self.uia.invoke(&el)?;
-                Ok(Outcome::new(format!("pressed {id}; effect not read back"), false))
+                Ok(Outcome::new(format!("pressed {id}; effect not read back"), false).with_delivery("ax"))
             }
             Action::AppendText(ElementId(id), text) => {
                 let el = self.resolve(app, id)?;
@@ -756,10 +775,10 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                 }
                 let before = self.uia.value(&el).unwrap_or_default();
                 let want = format!("{before}{text}");
-                self.uia.set_value(&el, &want)?;
+                let delivery = self.write_range(&el, &before, before.encode_utf16().count(), Some(0), text, &want)?;
                 let after = self.uia.value(&el).unwrap_or_default();
                 if after == want {
-                    Ok(Outcome::new(format!("appended to {id}; verified"), true).with_diff(snippet(&before, 200), snippet(&after, 200)))
+                    Ok(Outcome::new(format!("appended to {id}; verified"), true).with_diff(snippet(&before, 200), snippet(&after, 200)).with_delivery(delivery))
                 } else {
                     Err(ErrorCode::VerifyFailed)
                 }
@@ -777,10 +796,10 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
                     return Err(ErrorCode::Unsupported);
                 }
                 let before = self.uia.value(&el).unwrap_or_default();
-                self.uia.set_value(&el, text)?;
+                let delivery = self.write_range(&el, &before, 0, None, text, text)?;
                 let after = self.uia.value(&el).unwrap_or_default();
                 if after == *text {
-                    Ok(Outcome::new(format!("set {id}; verified"), true).with_diff(snippet(&before, 200), snippet(&after, 200)))
+                    Ok(Outcome::new(format!("set {id}; verified"), true).with_diff(snippet(&before, 200), snippet(&after, 200)).with_delivery(delivery))
                 } else {
                     Err(ErrorCode::VerifyFailed)
                 }
@@ -846,6 +865,8 @@ impl<B: Uia + 'static> Platform for UiaPlatform<B> {
             Action::Key(spec) if deskhand_core::parse_chord(spec).is_some_and(|c| !deskhand_core::is_system_chord(&c)) => self.front_of(app),
             // a raise puts the window above other apps' windows, which changes what the person sees: it follows the same rule
             Action::Window { op: deskhand_core::WindowOp::Raise, .. } => self.front_of(app),
+            // `SetFocus` on an element of a background app brings its window forward (seen live, R5.2), so a focus is a front action
+            Action::Perform(_, deskhand_core::Verb::Focus) => self.front_of(app),
             _ => Foreground::NotNeeded,
         }
     }
@@ -1008,6 +1029,17 @@ pub mod mock {
         /// A top-level window that cannot be moved or resized (`TransformPattern.CanMove` and `CanResize` are false), as a
         /// maximized one cannot.
         pub fixed: bool,
+        /// A classic Win32 control with a window handle (an `Edit`, a `Button`): it takes edit messages (`EM_REPLACESEL`) / `BM_CLICK`, and
+        /// UI Automation's proxy for it brings its window forward when a pattern is called (`Mock::proxy_activates`).
+        pub native: bool,
+        /// `ES_READONLY` / `IsReadOnly`: the pattern refuses to write it.
+        pub read_only: bool,
+        /// `WS_DISABLED` on the control itself.
+        pub disabled: bool,
+        /// A window or panel above it is disabled (the owner of an open modal dialog).
+        pub blocked: bool,
+        /// `EM_GETLIMITTEXT` (UTF-16 units); `None`: no limit.
+        pub limit: Option<usize>,
     }
 
     impl Default for Item {
@@ -1031,6 +1063,11 @@ pub mod mock {
                 selection: None,
                 minimized: false,
                 fixed: false,
+                native: false,
+                read_only: false,
+                disabled: false,
+                blocked: false,
+                limit: None,
             }
         }
     }
@@ -1139,9 +1176,28 @@ pub mod mock {
         pub no_ocr_language: bool,
         /// The window cannot be pictured (minimised, protected): `unavailable`.
         pub unpicturable: bool,
+        /// Like the real proxy for a classic Win32 control: a pattern call (`set_value`, `invoke`, `set_focus`) on a `native`
+        /// item brings this app to the front.
+        pub proxy_activates: Option<String>,
+        /// `replace_text_quiet` and `click_quiet` say the window did not take the message.
+        pub refuse_quiet: bool,
+        /// Every quiet write or click that was made: `replace_text` or `click`.
+        pub quiet_calls: Mutex<Vec<&'static str>>,
+        /// The next quiet write empties the control instead of writing (an edit that cut the text and lost the old): one time only.
+        pub quiet_empties_once: std::sync::atomic::AtomicBool,
+        /// After that, the window takes no more messages (it hung), so the old text has to be put back through the pattern.
+        pub quiet_dies_after_empty: std::sync::atomic::AtomicBool,
+        refuse_quiet_now: std::sync::atomic::AtomicBool,
     }
 
     impl Mock {
+        /// What the real proxy for a classic Win32 control does on a pattern call: it takes the front (`proxy_activates`).
+        fn proxy_pulls_forward(&self, e: &El) {
+            if let Some(app) = &self.proxy_activates {
+                if self.item(idx(e)).is_some_and(|i| i.native) { *self.foreground.lock().unwrap() = Some(app.clone()); }
+            }
+        }
+
         pub fn new(items: Vec<Item>, apps: Vec<(String, Vec<usize>)>) -> Self {
             Mock {
                 items: Mutex::new(items),
@@ -1197,6 +1253,12 @@ pub mod mock {
                 screen: Default::default(),
                 no_ocr_language: false,
                 unpicturable: false,
+                proxy_activates: None,
+                refuse_quiet: false,
+                quiet_calls: Default::default(),
+                quiet_empties_once: Default::default(),
+                quiet_dies_after_empty: Default::default(),
+                refuse_quiet_now: Default::default(),
             }
         }
         /// What the real bus does with `Name#pid`: the name, if that process exists, and a refusal of a bare name that fits two processes.
@@ -1396,6 +1458,8 @@ pub mod mock {
         }
         fn set_value(&self, e: &El, text: &str) -> Result<(), ErrorCode> {
             self.count();
+            self.proxy_pulls_forward(e);
+            if self.item(idx(e)).is_some_and(|i| i.read_only || i.disabled || i.blocked) { return Err(ErrorCode::Unavailable); } // as UI Automation refuses
             if self.swallow_sets {
                 return Ok(());
             }
@@ -1404,12 +1468,48 @@ pub mod mock {
             it.value = Some(if self.corrupt_sets { format!("{text}!") } else { text.to_string() });
             Ok(())
         }
+        fn replace_text_quiet(&self, e: &El, start: usize, len: Option<usize>, text: &str) -> Result<(), ErrorCode> {
+            let Some(item) = self.item(idx(e)).filter(|i| i.native && i.can_value) else { return Err(ErrorCode::Unsupported) };
+            // the same gate the real window messages go through
+            let style = (if item.password { crate::input::ES_PASSWORD } else { 0 }) | (if item.read_only { crate::input::ES_READONLY } else { 0 }) | (if item.disabled { crate::input::WS_DISABLED } else { 0 });
+            if !crate::input::quiet_edit_allowed(style, text, !item.blocked) { return Err(ErrorCode::Unsupported); }
+            if let Some(limit) = item.limit {
+                let cur = item.value.as_deref().unwrap_or("").encode_utf16().count();
+                if !crate::input::fits_edit_limit(cur, start, len, text.encode_utf16().count(), limit) { return Err(ErrorCode::Unsupported); }
+            }
+            if self.refuse_quiet || self.refuse_quiet_now.load(std::sync::atomic::Ordering::SeqCst) { return Err(ErrorCode::Unavailable); }
+            self.quiet_calls.lock().unwrap().push("replace_text");
+            let mut items = self.items.lock().unwrap();
+            let it = items.get_mut(idx(e)).ok_or(ErrorCode::NotFound)?;
+            if self.quiet_empties_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                it.value = Some(String::new());
+                if self.quiet_dies_after_empty.load(std::sync::atomic::Ordering::SeqCst) { self.refuse_quiet_now.store(true, std::sync::atomic::Ordering::SeqCst); }
+                return Ok(());
+            }
+            let old = it.value.clone().unwrap_or_default();
+            let len = len.unwrap_or_else(|| old.encode_utf16().count().saturating_sub(start));
+            let Some(new) = crate::input::splice_utf16(&old, start, len, text) else { return Err(ErrorCode::Unavailable) };
+            if !self.swallow_sets {
+                it.value = Some(if self.corrupt_sets { format!("{new}!") } else { new });
+                if it.selection.is_some() { it.selection = Some((start + text.encode_utf16().count(), 0)); } // the caret is after the new text
+            }
+            Ok(())
+        }
+        fn click_quiet(&self, e: &El) -> Result<(), ErrorCode> {
+            let Some(item) = self.item(idx(e)).filter(|i| i.native && i.can_invoke) else { return Err(ErrorCode::Unsupported) };
+            let style = if item.disabled { crate::input::WS_DISABLED } else { 0 };
+            if !crate::input::quiet_click_allowed(style, !item.blocked) { return Err(ErrorCode::Unsupported); }
+            if self.refuse_quiet { return Err(ErrorCode::Unavailable); }
+            self.quiet_calls.lock().unwrap().push("click");
+            Ok(())
+        }
         fn can_invoke(&self, e: &El) -> bool {
             self.count();
             self.item(idx(e)).is_some_and(|i| i.can_invoke)
         }
         fn invoke(&self, e: &El) -> Result<(), ErrorCode> {
             self.count();
+            self.proxy_pulls_forward(e);
             *self.invokes.lock().unwrap().entry(idx(e)).or_default() += 1;
             Ok(())
         }
@@ -1443,6 +1543,7 @@ pub mod mock {
         }
         fn set_focus(&self, e: &El) -> Result<(), ErrorCode> {
             if !self.item(idx(e)).is_some_and(|i| i.focusable) { return Err(ErrorCode::Unsupported); }
+            self.proxy_pulls_forward(e);
             if !self.swallow_focus { *self.focus.lock().unwrap() = Some(idx(e)); }
             Ok(())
         }
@@ -2693,6 +2794,8 @@ mod tests {
             fn value(&self, el: &El) -> Option<String> { self.0.value(el) }
             fn can_value(&self, el: &El) -> bool { self.0.can_value(el) }
             fn set_value(&self, el: &El, text: &str) -> Result<(), ErrorCode> { self.0.set_value(el, text) }
+            fn replace_text_quiet(&self, el: &El, start: usize, len: Option<usize>, text: &str) -> Result<(), ErrorCode> { self.0.replace_text_quiet(el, start, len, text) }
+            fn click_quiet(&self, el: &El) -> Result<(), ErrorCode> { self.0.click_quiet(el) }
             fn can_invoke(&self, el: &El) -> bool { self.0.can_invoke(el) }
             fn invoke(&self, el: &El) -> Result<(), ErrorCode> { self.0.invoke(el) }
             fn foreground(&self) -> Option<String> { self.0.foreground() }
