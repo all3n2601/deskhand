@@ -132,7 +132,8 @@ def x(*args):
 
 def xwin(name):
     """The X window id of the window titled exactly `name` (the first, if several)."""
-    out = x("search", "--name", f"^{re.escape(name)}$")
+    # only a mapped window: GTK also makes an unmapped 10x10 leader window with the same name
+    out = x("search", "--onlyvisible", "--name", f"^{re.escape(name)}$")
     return out.split()[0] if out else None
 
 
@@ -142,15 +143,15 @@ def client_size(win):
     return (int(w.group(1)), int(h.group(1))) if w and h else None
 
 
-def tree(mcp, app):
-    return mcp.call("read_tree", app=app, include_menus=False)[1]
+def tree(mcp, app, full=False):
+    return mcp.call("read_tree", app=app, include_menus=full)[1]
 
 
-def wait_tree(mcp, app, needle, seconds):
+def wait_tree(mcp, app, needle, seconds, full=False):
     end = time.time() + seconds
     t = ""
     while time.time() < end:
-        t = tree(mcp, app)
+        t = tree(mcp, app, full)
         if needle in t:
             return t
         time.sleep(0.5)
@@ -248,21 +249,26 @@ def main():
     # ---- a second toolkit: the GTK4 fixture from CI, with a list and a dialog ----
     env = dict(os.environ, DH_FIXTURE_NAME=GTK4_APP, GSK_RENDERER="cairo", LIST_ROWS="300", TABLE_ROWS="0")
     g = subprocess.Popen(["python3", GTK4_FIXTURE], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    t = wait_tree(mcp, GTK4_APP, "Save", 40)
-    print("=== read_tree " + GTK4_APP + " (first 40 lines)\n" + "\n".join(t.splitlines()[:40]), flush=True)
+    t = wait_tree(mcp, GTK4_APP, "Save", 40, full=True)
+    print("=== read_tree " + GTK4_APP + " include_menus (first 40 lines)\n" + "\n".join(t.splitlines()[:40]), flush=True)
+    compact = tree(mcp, GTK4_APP)
+    print("=== read_tree " + GTK4_APP + " compact (first 20 lines)\n" + "\n".join(compact.splitlines()[:20]), flush=True)
+    if 'Button "Save"' not in t:  # what the bus itself says, for the log
+        raw = subprocess.run([DH, "tree", GTK4_APP, "--full"], capture_output=True, text=True, timeout=30)
+        print("=== deskhand tree --full (in-process, first 30 lines)\n" + "\n".join((raw.stdout + raw.stderr).splitlines()[:30]), flush=True)
     check("the GTK4 fixture is read", 'Button "Save"' in t, t[:300])
     check("its list shows its first row", '"Row 0"' in t, t[:300])
     info("rows left out of the compact read: " + ("yes" if "hidden)" in t else "no (counted only where the toolkit gives positions)"))
     err, out, _ = mcp.call("press", app=GTK4_APP, role="Button", title="Open dialog")
     check("press Open dialog in GTK4", not err, out[:200])
-    t = wait_tree(mcp, GTK4_APP, '"OK"', 8)
+    t = wait_tree(mcp, GTK4_APP, '"OK"', 8, full=True)
     check("the dialog is read, with its OK button", 'Button "OK"' in t and '"Really?"' in t, t[:400])
     err, out, _ = mcp.call("press", app=GTK4_APP, role="Button", title="OK")
     check("press OK", not err, out[:200])
     end = time.time() + 8
-    while time.time() < end and '"Really?"' in tree(mcp, GTK4_APP):
+    while time.time() < end and '"Really?"' in tree(mcp, GTK4_APP, True):
         time.sleep(0.5)
-    t = tree(mcp, GTK4_APP)
+    t = tree(mcp, GTK4_APP, True)
     check("and the dialog is gone", '"Really?"' not in t and 'Button "Save"' in t, t[:400])
     text, png = shot(mcp, GTK4_APP)
     check("the GTK4 window is pictured too", png is not None and png_size(png) is not None and png_size(png)[0] > 0, text[:200])
