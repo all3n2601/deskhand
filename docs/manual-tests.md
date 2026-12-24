@@ -683,3 +683,51 @@ Not run: Notepad (WinUI; its window holds the person's tabs, so no probe), the `
 Not run (second pass): a real modal dialog (the disabled-window case is `EnableWindow` on the fixture, not a dialog), a check box or radio button pressed by `BM_CLICK`, a rich edit, a hung or higher integrity target.
 
 **Third pass (24 December 2026, release build of the working tree committed after `404216a`):** one long append. A background `append_text` of 33,000 characters after `abc` into the WinForms name box (default limit 32,767) answered `verify_failed`: the control itself holds at most its limit, so the new text cannot all be there. The old text was intact in front (`abc` then the new characters; the tree read is capped at 4,096 characters, so the full length was not measured). This is the same answer the pattern path gave before this change; the run does **not** show which path wrote it (the failed result carries no delivery or steal note), so the limit check is proven by the unit tests only. A message write moves or clears the person's own selection in a background edit; not measured. Not run: a message write that really truncates (the limit check blocks it; the restore is unit-tested with the mock only).
+
+## Manual checks: indicator helper front
+
+The activity indicator helper (`deskhand indicator-helper`, `crates/platform-macos/src/indicator.rs`) must never become the front app. Found on macOS (24 December 2026, debug build, the person's own app in front): with the helper as an accessory process (`setActivationPolicy:` 1, "UIElement"), the first call of a session made the helper the frontmost app for about 1 s in the live-check kit, and for as long as it lived in a private-daemon probe. Fixed by making the helper background-only (`setActivationPolicy:` 2, "BackgroundOnly") before any window exists.
+
+Poll the front app while the check runs (read only; it activates nothing). `poll.sh <log> <seconds>`:
+
+```sh
+#!/bin/zsh
+out=$1; end=$(( $(date +%s) + $2 )); last=""
+while (( $(date +%s) < end )); do
+  asn=$(lsappinfo front 2>/dev/null)
+  pid=$(lsappinfo info -only pid "$asn" 2>/dev/null | sed -n 's/.*pid *= *\([0-9][0-9]*\).*/\1/p' | head -1)
+  if [[ "$asn $pid" != "$last" ]]; then
+    cmd=""; [[ -n $pid ]] && cmd=$(ps -o command= -p $pid | cut -c1-110)
+    print "$(perl -MTime::HiRes=time -e 'printf "%d", time*1000') front=$asn pid=${pid:-none} $cmd" >> $out
+    last="$asn $pid"
+  fi
+  sleep 0.01
+done
+```
+
+Acceptance (TextEdit not running; from the checkout under test, after `cargo build -p deskhand-cli`):
+
+```sh
+./poll.sh before.log 60 &
+DESKHAND_NO_BUILD=1 DESKHAND_RESULTS=<scratch dir outside the repo> scripts/live-check.sh --no-foreground --only R3.8 </dev/null
+```
+
+Smaller probe without TextEdit: a private daemon in its own process group (`perl -e 'setpgrp(0,0); exec @ARGV' target/debug/deskhand daemon --socket <dir>/d.sock --audit <dir>/a.jsonl </dev/null`), then one `tools/call` of `list_windows` with `{"app":"Finder"}` through `deskhand mcp --socket <dir>/d.sock`, with the poll running. Running the helper by hand (`(echo "B TextEdit"; sleep 2.5; echo "E ok") | target/debug/deskhand indicator-helper`), even with `open -g -a TextEdit <file>` at the same moment, did **not** reproduce it: only a helper spawned by the daemon was activated.
+
+**Before (accessory helper).** Kit: `FAIL setup: the front app changed from T3 Code (Nightly) to deskhand while opening the scratch files`. Poll (the helper was spawned at the `open_resource` request, 383522 in the audit log):
+
+```
+1798137382392 front=ASN:0x0-0x5d35d3: pid=3697 T3 Code (Nightly)
+1798137383658 front=ASN:0x0-0x69c69c: pid=91407 target/debug/deskhand indicator-helper
+1798137384682 front=ASN:0x0-0x5d35d3: pid=3697 T3 Code (Nightly)
+```
+
+Daemon probe with a temporary trace in the helper (epoch ms, `[NSApp isActive]`): `finishLaunching` returned at 582866 with `active=false`; the first pass of the loop ordered the pill front (`orderFrontRegardless`) and dequeued an AppKit-defined event (type 13) at 582924, still `active=false`; from the next pass, 582960, `active=true`. The poll saw the helper in front at 582926 until it hid at 584353. Launch Services listed it as `type="UIElement"` and `(in front)`.
+
+**After (background-only helper).** Daemon probe: no front change (`1798137661446 front=ASN:0x0-0x5d35d3: pid=3697 T3 Code (Nightly)` and nothing else), the pill on screen (`CGWindowListCopyWindowInfo`, on-screen only: one window of the helper at layer 101, alpha 1), Launch Services type `BackgroundOnly`. By hand with `B` and a `P` line, both panels (the pill and the 56 by 56 pointer) were on screen at alpha 1. Kit: `PASS setup` (scratch document open in TextEdit, folder in Finder), `PASS R3.8` (undo took the appended text out and left the rest), front app T3 Code (Nightly) at the start and the end, and the poll log for the whole run is one line:
+
+```
+1798137671654 front=ASN:0x0-0x5d35d3: pid=3697 T3 Code (Nightly)
+```
+
+Not measured: why only the daemon-spawned helper was activated (the parent process and process group differ from a hand run); a release build; another macOS version.

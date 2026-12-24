@@ -12,13 +12,19 @@
 //! last one. It is never drawn for an accessibility action (`press`, `set_value`) or a refused call (the engine sends no `P` line
 //! for those), and draws no text at all.
 //!
-//! The pill never takes focus (an accessory process, a non-activating panel), never receives a click (the mouse passes through it),
+//! The pill never takes focus (a background-only process, a non-activating panel), never receives a click (the mouse passes through it),
 //! shows only the app's name and never any text from the app, and is not counted as a window covering the app the pointer tools aim
 //! at (`is_pill`). The pure parts, the line format, the name cleaning and the show/hide timing, are tested without a screen.
 use deskhand_core::{Activity, PointerKind};
 
 /// The argument that makes `deskhand` run as the helper (not listed in the usage text: it is not for people to call).
 pub const HELPER_ARG: &str = "indicator-helper";
+
+/// The helper's `NSApplicationActivationPolicy`: prohibited (2, Launch Services' "BackgroundOnly"), never accessory (1, "UIElement").
+/// Measured on macOS: an accessory helper spawned by the daemon was made the active, frontmost app as its first panel was ordered on
+/// screen (an AppKit-defined event arrived and `isActive` turned true within about 40 ms), and kept the front, and the keyboard, until
+/// it hid. A background-only process can never be activated, and its click-through panels are still drawn at their level.
+const HELPER_ACTIVATION_POLICY: isize = 2;
 
 /// How long the pill stays after the last call ended well.
 const LINGER_MS: u64 = 2_500;
@@ -455,7 +461,8 @@ mod mac {
         unsafe {
             let outer = objc_autoreleasePoolPush();
             let app = send!(Id; class!("NSApplication"), "sharedApplication");
-            send!(bool; app, "setActivationPolicy:", 1isize => isize); // accessory: no Dock icon, no menu bar, never the active app
+            // before any window exists: background only, so no Dock icon, no menu bar, and never the active app (see the constant)
+            send!(bool; app, "setActivationPolicy:", HELPER_ACTIVATION_POLICY => isize);
             send!((); app, "finishLaunching");
             let (sx, _sy, sw, main_h) = crate::displays::main_bounds();
             let initial = Rect { x: 0.0, y: 0.0, w: 320.0, h: 28.0 };
@@ -578,6 +585,12 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_helper_is_background_only_so_it_can_never_take_the_front() {
+        // NSApplicationActivationPolicyProhibited; accessory (1) let the system activate the helper when its first panel went up
+        assert_eq!(HELPER_ACTIVATION_POLICY, 2);
+    }
 
     #[test]
     fn a_name_is_made_safe_to_draw() {
