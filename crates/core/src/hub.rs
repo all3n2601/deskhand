@@ -463,6 +463,31 @@ impl<P: Platform> Hub<P> {
         }
     }
 
+    /// A window lease reads the app's windows (and answers one's title): it is judged as a read is, by the session's own policy, the
+    /// daemon's policy and the read capability under both (`check_read`), before any window is listed. The refusal is the one the read
+    /// tools give, and says nothing of the app's windows or whether it runs.
+    pub(super) fn check_lease_read(&mut self, sid: &str, app: &str) -> Result<(), ErrorCode> {
+        self.check_session_policy(sid, app)?;
+        let policy = self.session(sid)?.policy.clone();
+        self.engine.set_actor(sid);
+        self.engine.set_actor_policy(Some(policy));
+        let r = self.engine.check_read(app);
+        self.engine.set_actor_policy(None);
+        r
+    }
+
+    /// Whether `sid` may see the leases on `app` (`lease.list` from a session): what `check_lease_read` would let through, with
+    /// nothing counted or said.
+    pub(super) fn may_see_leases(&mut self, sid: &str, app: &str) -> bool {
+        let Ok(s) = self.session(sid) else { return false };
+        let policy = s.policy.clone();
+        if !self.engine.permits(&policy, app) { return false; }
+        self.engine.set_actor_policy(Some(policy));
+        let yes = self.engine.may_read(app);
+        self.engine.set_actor_policy(None);
+        yes
+    }
+
     fn drop_if_expired(&mut self, app: &str) {
         let now = self.clock.now_ms();
         if self.leases.get(lease_key(app)).is_some_and(|l| l.expires_ms <= now) {
@@ -584,6 +609,8 @@ impl<P: Platform> Hub<P> {
     fn lease_inner(&mut self, sid: &str, app: &str, ttl_ms: Option<u64>) -> Result<u64, ErrorCode> {
         self.engine.clear_detail();
         self.check_session_policy(sid, app)?;
+        // the daemon's policy too, as every tool that touches the app: a lease on an app the policy denies is refused like a read of it
+        self.engine.check(app)?;
         let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_MS).clamp(MIN_LEASE_MS, MAX_LEASE_MS);
         self.drop_if_expired(app);
         if let Some(l) = self.leases.get(lease_key(app)) {
