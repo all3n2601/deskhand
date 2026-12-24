@@ -498,6 +498,9 @@ jobs:
         include:
           - { os: ubuntu-24.04, node-version: "18" }
           - { os: ubuntu-24.04, node-version: "22" }
+          # npm 11 blocks a dependency's install scripts unless the project approves them (docs/packaging-validation.md):
+          # the runners' own npm is 10.x, so this leg installs the npm the owner's machine has.
+          - { os: ubuntu-24.04, node-version: "22", npm: "11.20.0" }
           - { os: macos-latest, node-version: "22" }
           - { os: windows-latest, node-version: "22" }
     steps:
@@ -507,6 +510,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node-version }}
+      - name: Pin npm
+        if: matrix.npm
+        run: npm install -g npm@${{ matrix.npm }}
       - run: npm --version
       - name: Pack the launcher, install the tarball, run it
         run: node scripts/validate-packages.mjs --only npm

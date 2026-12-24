@@ -256,6 +256,16 @@ function stepBrew(ctx) {
     const audit = run("brew", auditArgs, { env });
     lines.push(`$ brew ${auditArgs.join(" ")}  ->  exit ${audit.status}`, tail(`${audit.stdout}${audit.stderr}`));
     if (audit.status !== 0) status = "fail";
+    if (status === "pass") {
+      // Mutation check: the same formula without its `license` line must FAIL the audit, or a green audit proves nothing.
+      const f = join(dir, "Formula/deskhand.rb");
+      const good = readFileSync(f, "utf8");
+      writeFileSync(f, good.split("\n").filter((l) => !/^\s*license /.test(l)).join("\n"));
+      const bad = run("brew", ["audit", "--strict", "--formula", formula], { env });
+      writeFileSync(f, good);
+      lines.push(`mutation check: the formula without its license line  ->  brew audit exit ${bad.status} (must not be 0)`);
+      if (bad.status === 0) { status = "fail"; lines.push("brew audit accepted a formula with no license: its answer cannot be trusted"); }
+    }
   } finally {
     const un = run("brew", ["untap", BREW_TAP], { env });
     if (un.status !== 0 && existsSync(dir) && existsSync(join(dir, TAP_MARKER))) rmSync(dir, { recursive: true, force: true });
