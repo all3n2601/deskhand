@@ -24,10 +24,11 @@ tool = "type_text"
 text = "{{folder}}"
 expect = { value_contains = { role = "AXTextField", text = "{{folder}}" } }
 
+# the Go to Folder field is gone (Finder took the path); otherwise the new folder would land in whatever window is in front
 [[steps]]
 tool = "press_key"
 key = "Return"
-expect = { element_exists = { role = "AXWindow" } }
+expect = { element_absent = { role = "AXTextField", text = "{{folder}}" }, element_exists = { role = "AXWindow" } }
 
 [[steps]]
 tool = "menu_action"

@@ -116,12 +116,11 @@ fn scripted_tree(stem: &str, app: &str) -> Node {
         ]),
         "finder-open-folder" | "finder-new-folder" | "finder-rename" | "finder-duplicate" | "finder-reveal"
         | "finder-move-to-trash" => Node::new("", "AXApplication").with_title(app).with_children(vec![
+            // as Finder's list view shows it: a row has no name of its own, its name is a field inside it; another item
+            // (other.txt) is selected until Go to Folder selects the one named
             Node::new("", "AXWindow").with_title("Documents").with_children(vec![
                 Node::new("", "AXTextField").with_title("Go to the folder:").with_value(""),
-                Node::new("", "AXOutline").with_children(vec![
-                    Node::new("", "AXRow").with_title("notes.txt"),
-                    Node::new("", "AXRow").with_title("other.txt"),
-                ]),
+                Node::new("", "AXOutline").with_children(vec![finder_row("notes.txt", false), finder_row("other.txt", true)]),
             ]),
         ]),
         "calculator-compute" => Node::new("", "AXApplication").with_title(app).with_children(vec![
@@ -171,7 +170,61 @@ fn scripted_tree(stem: &str, app: &str) -> Node {
     root
 }
 
+fn finder_row(name: &str, selected: bool) -> Node {
+    Node::new("", "AXRow").with_selected(selected).with_children(vec![Node::new("", "AXCell").with_children(vec![Node::new("", "AXTextField").with_value(name)])])
+}
+
+/// The Finder window's rows (after Go to Folder closed its field, the outline is the window's first child).
+fn finder_rows(t: &mut Node) -> &mut Vec<Node> {
+    let w = &mut t.children[0];
+    let i = w.children.iter().position(|c| c.role == "AXOutline").unwrap();
+    &mut w.children[i].children
+}
+
+fn row_name(r: &Node) -> String {
+    r.children[0].children[0].value.clone().unwrap_or_default()
+}
+
+/// What Return in Go to Folder does: the field goes away, and for an item path the item becomes the one selected.
+fn go_to_folder_done(select: Option<&'static str>) -> impl Fn(&mut Node) + Send + 'static {
+    move |t: &mut Node| {
+        t.children[0].children.retain(|c| c.role != "AXTextField");
+        if let Some(name) = select {
+            for r in finder_rows(t) {
+                r.selected = row_name(r) == name;
+            }
+        }
+        t.assign_ids();
+    }
+}
+
+/// A Finder recipe's fake, with Go to Folder working (`go_works`) or not (its field stays and nothing is selected
+/// anew), and the menu choice's effect scripted after step 5.
+fn finder_platform(stem: &str, go_works: bool) -> FakePlatform {
+    let p = FakePlatform::with_tree("Finder", scripted_tree(stem, "Finder")).with_menus(menus());
+    let p = if go_works {
+        let select = if matches!(stem, "finder-open-folder" | "finder-new-folder") { None } else { Some("notes.txt") };
+        p.also_drift_after(4, go_to_folder_done(select))
+    } else {
+        p
+    };
+    match stem {
+        "finder-duplicate" => p.also_drift_after(5, |t| {
+            finder_rows(t).push(finder_row("notes copy.txt", false));
+            t.assign_ids();
+        }),
+        "finder-move-to-trash" => p.also_drift_after(5, |t| {
+            finder_rows(t).retain(|r| row_name(r) != "notes.txt");
+            t.assign_ids();
+        }),
+        _ => p,
+    }
+}
+
 fn scripted_platform(stem: &str, app: &str) -> FakePlatform {
+    if stem.starts_with("finder-") {
+        return finder_platform(stem, true);
+    }
     let p = FakePlatform::with_tree(app, scripted_tree(stem, app)).with_menus(menus());
     match stem {
         "open-file-in-app" => p.drift_after(6, |t| {
@@ -180,15 +233,6 @@ fn scripted_platform(stem: &str, app: &str) -> FakePlatform {
         }),
         "save-file-as" => p.drift_after(7, |t| {
             t.children[0].children.retain(|c| c.role != "AXSheet");
-            t.assign_ids();
-        }),
-        // Finder's menu choices do nothing in the fake: the change each makes is scripted after the step that makes it
-        "finder-duplicate" => p.drift_after(5, |t| {
-            t.children[0].children[1].children.push(Node::new("", "AXRow").with_title("notes copy.txt"));
-            t.assign_ids();
-        }),
-        "finder-move-to-trash" => p.drift_after(5, |t| {
-            t.children[0].children[1].children.retain(|r| r.title != "notes.txt");
             t.assign_ids();
         }),
         // a press of Send would leave its mark in the body
@@ -458,8 +502,75 @@ fn finder_args() -> BTreeMap<String, String> {
     BTreeMap::from([("folder".into(), "~/Documents".into()), ("name".into(), "notes.txt".into())])
 }
 
+fn names(b: &Local<FakeDesktop>) -> Vec<String> {
+    let mut t = b.0.platform.tree("Finder").unwrap();
+    finder_rows(&mut t).iter().map(row_name).collect()
+}
+
 fn still_there(b: &Local<FakeDesktop>) -> bool {
-    b.0.platform.tree("Finder").unwrap().find("AXRow", Some("notes.txt")).is_some()
+    names(b).iter().any(|n| n == "notes.txt")
+}
+
+#[test]
+fn a_finder_recipe_stops_before_its_menu_choice_unless_go_to_folder_closed_and_selected_the_item() {
+    let args = |stem: &str| {
+        let mut a = finder_args();
+        if stem == "finder-rename" {
+            a.insert("new_name".into(), "final.txt".into());
+        }
+        a
+    };
+    for stem in ["finder-move-to-trash", "finder-rename", "finder-duplicate", "finder-reveal"] {
+        let r = recipe(stem);
+        // (a) Go to Folder did not take the path: its field is still there, and other.txt is still the selected item
+        let field_stays = finder_platform(stem, false);
+        // (b) the field closed but the item named is not the one selected (other.txt still is)
+        let wrong_selection = {
+            let p = FakePlatform::with_tree("Finder", scripted_tree(stem, "Finder")).with_menus(menus()).also_drift_after(4, go_to_folder_done(None));
+            match stem {
+                "finder-move-to-trash" => p.also_drift_after(5, |t| {
+                    finder_rows(t).retain(|r| !r.selected); // what Move to Trash would do to the selection
+                    t.assign_ids();
+                }),
+                "finder-duplicate" => p.also_drift_after(5, |t| {
+                    finder_rows(t).push(finder_row("other copy.txt", false));
+                    t.assign_ids();
+                }),
+                _ => p,
+            }
+        };
+        // (c) the field stays and the selected item's name only contains the one named (the name check is a substring):
+        // only "the field is gone" stops this one
+        let lookalike = {
+            let mut t = scripted_tree(stem, "Finder");
+            finder_rows(&mut t)[1] = finder_row("old-notes.txt", true);
+            t.assign_ids();
+            let p = FakePlatform::with_tree("Finder", t).with_menus(menus());
+            match stem {
+                "finder-move-to-trash" => p.also_drift_after(5, |t| {
+                    finder_rows(t).retain(|r| !r.selected);
+                    t.assign_ids();
+                }),
+                _ => p,
+            }
+        };
+        for (case, platform, before) in [
+            ("field stays", field_stays, ["notes.txt", "other.txt"]),
+            ("wrong item selected", wrong_selection, ["notes.txt", "other.txt"]),
+            ("field stays, a look-alike is selected", lookalike, ["notes.txt", "old-notes.txt"]),
+        ] {
+            let mut b = Local(Engine::new(FakeDesktop::new().with("Finder", platform), Policy::deny(vec![])).with_risky(RiskyMode::Allow));
+            let out = run(&mut b, &r, &args(stem), false).unwrap();
+            assert!(out.is_error && out.text.contains("stopped at step 4 of"), "{stem}, {case}: {}", out.text);
+            assert!(out.text.contains("expect: FAIL") && !out.text.contains("5. menu_action"), "{stem}, {case}: {}", out.text);
+            assert_eq!(names(&b), before.map(String::from).to_vec(), "{stem}, {case}: nothing was trashed, copied or renamed");
+        }
+    }
+    // a new folder lands in the window Go to Folder opened, or is not made at all
+    let r = recipe("finder-new-folder");
+    let mut b = Local(Engine::new(FakeDesktop::new().with("Finder", finder_platform("finder-new-folder", false)), Policy::deny(vec![])));
+    let out = run(&mut b, &r, &finder_args(), false).unwrap();
+    assert!(out.is_error && out.text.contains("stopped at step 4 of 7") && !out.text.contains("5. menu_action"), "{}", out.text);
 }
 
 #[test]

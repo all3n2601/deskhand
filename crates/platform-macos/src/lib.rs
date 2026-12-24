@@ -483,9 +483,13 @@ mod ax {
         pub value: Option<super::RawValue>,
         pub children: Vec<CFType>,
         pub frame: Option<super::Rect>,
+        /// A row the app reports selected (`AXSelected`): what a recipe checks before acting on "the selected item".
+        /// Read for rows only.
+        pub selected: bool,
     }
 
-    const FACT_ATTRS: [&str; 8] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXChildren", "AXPosition", "AXSize"];
+    /// `AXSelected` is last: it rides in the same batch read, and a one-by-one read skips it for anything but a row.
+    const FACT_ATTRS: [&str; 9] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXChildren", "AXPosition", "AXSize", "AXSelected"];
 
     /// A point or size stored in an `AXValue` (kAXValueCGPointType = 1, kAXValueCGSizeType = 2).
     fn pair(v: &Option<CFType>, kind: u32) -> Option<(f64, f64)> {
@@ -533,10 +537,13 @@ mod ax {
                 }
             }
         } else {
-            // the app refuses batch reads: one read per attribute, as before
-            for (i, slot) in got.iter_mut().enumerate() { *slot = attr(el, FACT_ATTRS[i]); }
+            // the app refuses batch reads: one read per attribute, as before (and AXSelected only for a row)
+            for (i, slot) in got.iter_mut().enumerate().take(FACT_ATTRS.len() - 1) { *slot = attr(el, FACT_ATTRS[i]); }
         }
         let text = |v: &Option<CFType>| v.as_ref().and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string());
+        let is_row = text(&got[0]).as_deref() == Some("AXRow");
+        if is_row && got[8].is_none() { got[8] = attr(el, "AXSelected"); }
+        let selected = is_row && got[8].as_ref().and_then(|v| v.downcast::<core_foundation::boolean::CFBoolean>()).map(bool::from) == Some(true);
         let mut children: Vec<CFType> = got[5].as_ref().and_then(|v| v.downcast::<CFArray>()).map(|a| {
             (0..a.len()).filter_map(|i| a.get(i).map(|p| unsafe { CFType::wrap_under_get_rule(*p) })).collect()
         }).unwrap_or_default();
@@ -549,6 +556,7 @@ mod ax {
             value: got[4].as_ref().and_then(raw_value),
             children,
             frame: pair(&got[6], 1).zip(pair(&got[7], 2)).map(|((x, y), (w, h))| super::Rect { x, y, w, h }),
+            selected,
         }
     }
 
@@ -3181,6 +3189,7 @@ impl Platform for MacPlatform {
             node.bounds = f.frame.map(|r| Bounds::new(r.x.round() as i32, r.y.round() as i32, r.w.round() as i32, r.h.round() as i32));
             node.title = pick_label(f.title, f.description);
             node.value = value_text(&f.role, f.subrole.as_deref(), f.value);
+            node.selected = f.selected;
             let skip = (!menus && f.role == "AXMenu") || depth >= MAX_DEPTH;
             if skip {
                 node.collapsed = f.children.len(); // at least this many: what is below them was not read

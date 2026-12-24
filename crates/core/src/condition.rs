@@ -12,15 +12,21 @@ pub struct Spec {
     pub title: Option<String>,
     /// Case-insensitive text in the title or the value.
     pub text: Option<String>,
+    /// Whether the element is selected (`Node::selected`) or inside a selected element: Finder's row is the selected
+    /// node and its name is a field inside it, so `{role: AXTextField, text: name, selected: true}` is "the selected
+    /// row's name". Narrows the others; on its own it selects nothing.
+    pub selected: Option<bool>,
 }
 
 impl Spec {
     pub fn is_empty(&self) -> bool { self.id.is_none() && self.role.is_none() && self.title.is_none() && self.text.as_deref().is_none_or(str::is_empty) }
 
-    fn matches(&self, n: &Node) -> bool {
+    /// `in_selected`: the node or one of its ancestors is selected.
+    fn matches(&self, n: &Node, in_selected: bool) -> bool {
         self.id.as_deref().is_none_or(|i| n.id == i)
             && self.role.as_deref().is_none_or(|r| n.role == r)
             && self.title.as_deref().is_none_or(|t| n.title == t)
+            && self.selected.is_none_or(|s| in_selected == s)
             && self.text.as_deref().filter(|t| !t.is_empty()).is_none_or(|t| {
                 let t = t.to_lowercase();
                 n.title.to_lowercase().contains(&t) || n.value.as_ref().is_some_and(|v| v.to_lowercase().contains(&t))
@@ -30,12 +36,13 @@ impl Spec {
     /// The elements this selects, in tree order. The app's own root node is never one of them (its
     /// title is the app's name, which would match almost anything).
     fn find<'a>(&self, root: &'a Node) -> Vec<&'a Node> {
-        fn go<'a>(n: &'a Node, s: &Spec, out: &mut Vec<&'a Node>) {
-            if s.matches(n) { out.push(n); }
-            for c in &n.children { go(c, s, out); }
+        fn go<'a>(n: &'a Node, s: &Spec, in_selected: bool, out: &mut Vec<&'a Node>) {
+            let here = in_selected || n.selected;
+            if s.matches(n, here) { out.push(n); }
+            for c in &n.children { go(c, s, here, out); }
         }
         let mut out = vec![];
-        for c in &root.children { go(c, self, &mut out); }
+        for c in &root.children { go(c, self, false, &mut out); }
         out
     }
 
@@ -46,6 +53,7 @@ impl Spec {
         if let Some(r) = &self.role { p.push(snippet(r, 40)); }
         if let Some(t) = &self.title { p.push(quote(&snippet(t, 80))); }
         if let Some(t) = self.text.as_deref().filter(|t| !t.is_empty()) { p.push(format!("containing {}", quote(&snippet(t, 80)))); }
+        if let Some(s) = self.selected { p.push(if s { "selected".into() } else { "not selected".into() }); }
         p.join(" ")
     }
 }
@@ -231,6 +239,23 @@ mod tests {
         let t = tree();
         assert!(!Condition::Exists(spec(Some("AXApplication"), None)).check(&t).ok);
         assert!(Condition::Absent(spec(None, Some("Notes"))).check(&t).ok, "the app's own name must not make an absent title present");
+    }
+
+    #[test]
+    fn selected_matches_a_selected_element_and_what_is_inside_it_and_nothing_else() {
+        let mut t = Node::new("", "AXApplication").with_children(vec![Node::new("", "AXOutline").with_children(vec![
+            Node::new("", "AXRow").with_children(vec![Node::new("", "AXTextField").with_value("notes.txt")]),
+            Node::new("", "AXRow").with_selected(true).with_children(vec![Node::new("", "AXTextField").with_value("other.txt")]),
+        ])]);
+        t.assign_ids();
+        let spec = |name: &str, sel: Option<bool>| Spec { role: Some("AXTextField".into()), text: Some(name.into()), selected: sel, ..Spec::default() };
+        assert!(spec("other.txt", Some(true)).find(&t).len() == 1, "the name inside the selected row");
+        assert!(spec("notes.txt", Some(true)).find(&t).is_empty(), "a row that is there but not selected");
+        assert!(spec("notes.txt", Some(false)).find(&t).len() == 1);
+        assert!(spec("notes.txt", None).find(&t).len() == 1, "no `selected`: as before");
+        assert!(Spec { role: Some("AXRow".into()), selected: Some(true), ..Spec::default() }.find(&t).len() == 1);
+        assert!(Spec { selected: Some(true), ..Spec::default() }.is_empty(), "on its own it selects nothing");
+        assert!(spec("other.txt", Some(true)).describe().ends_with("selected"));
     }
 
     #[test]

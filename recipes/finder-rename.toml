@@ -29,10 +29,11 @@ tool = "type_text"
 text = "{{folder}}/{{name}}"
 expect = { value_contains = { role = "AXTextField", text = "{{folder}}/{{name}}" } }
 
+# the Go to Folder field is gone (Finder took the path) and the item is in the selected row; otherwise stop here
 [[steps]]
 tool = "press_key"
 key = "Return"
-expect = { element_exists = { text = "{{name}}" } }
+expect = { element_absent = { role = "AXTextField", text = "{{folder}}/{{name}}" }, element_exists = { text = "{{name}}", selected = true } }
 
 [[steps]]
 tool = "menu_action"
