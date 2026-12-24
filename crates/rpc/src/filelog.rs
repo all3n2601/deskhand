@@ -48,6 +48,44 @@ fn archive_numbers(path: &Path) -> Vec<usize> {
     v
 }
 
+/// Every file of the log at `path`: the rotated ones (oldest first) and then the active file, those that exist.
+pub fn log_files(path: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = archive_numbers(path).into_iter().rev().map(|n| rotated(path, n)).collect();
+    if path.exists() { files.push(path.to_path_buf()); }
+    files
+}
+
+/// The lock file that says a process is writing the log at `path`: `.<name>.lock` next to it, hidden and not named
+/// `<name>.*`, so nothing that collects the log's files (a shipper globbing `audit.jsonl*`) picks it up.
+fn lock_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "audit".into());
+    path.with_file_name(format!(".{name}.lock"))
+}
+
+/// Take the one-writer lock of the log at `path`, or refuse. Two writers on one file would each carry on from the last
+/// hash they saw, so the second record of the pair would not chain to the first: the log would fork. The lock is an
+/// advisory OS lock on `lock_path`, held for as long as the `FileLog` lives and let go by the OS when the process ends
+/// (a crash leaves no stale lock). Readers (`audit --verify`, `audit export`, `--follow`) do not take it.
+fn take_writer_lock(path: &Path) -> Result<File, String> {
+    let lp = lock_path(path);
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(&lp).map_err(|e| format!("cannot open the audit log lock {}: {e}", lp.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "audit log {} is already being written by another deskhand process (a daemon, or another `deskhand mcp --audit`): a second writer would fork its hash chain. Give this one its own --audit file",
+            path.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock the audit log {}: {e}", lp.display())),
+    }
+}
+
 fn rotated(path: &Path, n: usize) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(format!(".{n}"));
@@ -104,15 +142,34 @@ struct Scan {
 /// says whether the file must begin at seq 1 (the active file does; the oldest rotated file may start
 /// later because older ones were deleted).
 fn scan(path: &Path, before: Option<Link>, from_start: bool) -> Result<Scan, String> {
+    scan_with(path, before, from_start, |_, _, _| {})
+}
+
+fn scan_with(
+    path: &Path,
+    before: Option<Link>,
+    from_start: bool,
+    on_record: impl FnMut(&[u8], &AuditRecord, &str),
+) -> Result<Scan, String> {
     let f = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Scan { last: before, ..Scan::default() }),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    scan_reader(&mut BufReader::new(f), path, before, from_start)
+    scan_reader_with(&mut BufReader::new(f), path, before, from_start, on_record)
 }
 
 fn scan_reader(r: &mut impl BufRead, path: &Path, before: Option<Link>, from_start: bool) -> Result<Scan, String> {
+    scan_reader_with(r, path, before, from_start, |_, _, _| {})
+}
+
+fn scan_reader_with(
+    r: &mut impl BufRead,
+    path: &Path,
+    before: Option<Link>,
+    from_start: bool,
+    mut on_record: impl FnMut(&[u8], &AuditRecord, &str),
+) -> Result<Scan, String> {
     let mut out = Scan { last: before.clone(), ..Scan::default() };
     let mut prev: Option<Link> = before;
     let mut first = true;
@@ -172,7 +229,9 @@ fn scan_reader(r: &mut impl BufRead, path: &Path, before: Option<Link>, from_sta
             None => out.legacy += 1,
         }
         let chained = rec.prev.is_some() || chained_before;
-        let link = Link { seq: rec.seq, hash: sha256::hex(&raw), chained };
+        let hash = sha256::hex(&raw);
+        on_record(&raw, &rec, &hash);
+        let link = Link { seq: rec.seq, hash, chained };
         out.last = Some(link.clone());
         prev = Some(link);
         out.records += 1;
@@ -263,6 +322,40 @@ pub fn verify_chain(path: &Path) -> Result<Report, String> {
     Ok(rep)
 }
 
+/// Export records matching `filter` across every rotated file (oldest first) and the active file,
+/// verifying the ENTIRE hash chain as it reads. Returns the formatted output (`jsonl` or `csv`)
+/// alongside the `ChainProof` (including `first_hash`, `last_hash`, `first_prev_hash`,
+/// `log_head_hash`, `chain_intact`, and `broken` if any link failed).
+pub fn export(
+    path: &Path,
+    filter: &deskhand_core::ExportFilter,
+    format: deskhand_core::ExportFormat,
+) -> Result<(String, deskhand_core::ChainProof), String> {
+    filter.validate()?;
+    let files = log_files(path);
+    let mut source_records = 0u64;
+    let mut broken: Option<Break> = None;
+    let mut link: Option<Link> = None;
+    let mut selected: Vec<deskhand_core::ExportedLine> = Vec::new();
+    for f in files {
+        let s = scan_with(&f, link.clone(), f == path, |raw, rec, hash| {
+            if filter.matches(rec) {
+                selected.push(deskhand_core::ExportedLine {
+                    raw: String::from_utf8_lossy(raw).into_owned(),
+                    record: rec.clone(),
+                    hash: hash.to_string(),
+                });
+            }
+        }).map_err(|e| format!("{}: {e}", f.display()))?;
+        source_records += s.records;
+        if broken.is_none() { broken = s.broken; }
+        link = s.last;
+    }
+    let log_head_hash = link.map(|l| l.hash);
+    let broken_str = broken.map(|b| b.to_string());
+    Ok(deskhand_core::build_chain_proof(&selected, format, source_records, log_head_hash, broken_str))
+}
+
 /// Append-only JSONL audit log. Opened with O_APPEND and restricted to the current
 /// user (mode 0600, or a user-only ACL on Windows); each record is one `write`
 /// followed by `fsync`. Each record carries the SHA-256 of the line before it, so editing, removing,
@@ -275,6 +368,8 @@ pub struct FileLog {
     path: PathBuf,
     opts: Options,
     file: File,
+    /// The one-writer lock (`take_writer_lock`), held for as long as this log is open.
+    _lock: File,
     next_seq: u64,
     last_hash: String,
     /// Bytes in the file after the last complete record: where to cut back to if a write fails halfway.
@@ -390,6 +485,8 @@ impl FileLog {
                 let _ = make_private(dir, 0o700);
             }
         }
+        // before anything is changed (a torn tail cut, a record written): one writer per log
+        let lock = take_writer_lock(path)?;
         if cut_torn_tail(path)? {
             eprintln!("audit log {}: dropped an incomplete last record (the previous run stopped mid-write)", path.display());
         }
@@ -406,7 +503,7 @@ impl FileLog {
         };
         let chain_break = s.broken.map(|b| format!("the hash chain is broken at {b}"));
         if let Some(b) = &chain_break { eprintln!("warning: audit log {b}"); }
-        Ok(Self { path: path.to_path_buf(), opts, file, next_seq, last_hash, len, detached: false, chain_break, rotation_warned: false })
+        Ok(Self { path: path.to_path_buf(), opts, file, _lock: lock, next_seq, last_hash, len, detached: false, chain_break, rotation_warned: false })
     }
 
     /// Move the full file aside and start a new one. Nothing is lost if this fails before the rename;

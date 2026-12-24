@@ -67,6 +67,8 @@ pub struct EvalOpts {
 pub enum Command {
     Daemon,
     Audit,
+    /// `audit export`: export a range/time-window of the hash-chained audit log as JSONL or CSV (R4.6).
+    AuditExport,
     /// `top [--once] [--interval SECONDS] [--daemon | --socket <path>]`: live view of daemon metrics (R7.8).
     Top,
     Eval,
@@ -255,6 +257,29 @@ pub struct Cli {
     pub approver_prompt: bool,
     /// `daemon --approver auth`: the same, answered with Touch ID or the account password instead of a click.
     pub approver_auth: bool,
+    /// `daemon --approver notify`: post an OS notification for each parked `ask`; socket decisions stay open.
+    pub approver_notify: bool,
+    /// `mcp --elicit-approvals`: put a parked `ask` to the agent's own MCP client (form elicitation). Off by default: the
+    /// agent's host answers, so it is the weaker approver. In-process it needs `--audit`.
+    pub elicit_approvals: bool,
+    // ---- r4.6 audit export ----
+    /// `audit export`: `jsonl` (default) or `csv`.
+    pub export_format: Option<String>,
+    /// `audit export`: inclusive lower sequence number bound.
+    pub from_seq: Option<u64>,
+    /// `audit export`: inclusive upper sequence number bound.
+    pub to_seq: Option<u64>,
+    /// `audit export`: inclusive lower timestamp bound (epoch ms or UTC ISO-8601).
+    pub since: Option<String>,
+    /// `audit export`: inclusive upper timestamp bound (epoch ms or UTC ISO-8601).
+    pub until: Option<String>,
+    /// `audit export`: write the JSON chain proof to this file.
+    pub proof: Option<String>,
+    /// `audit export`: export even if the hash chain is broken (flagged in proof and stderr).
+    pub allow_broken: bool,
+    /// `audit export`: replace an existing `--out` / `--proof` file (refused without it).
+    pub force: bool,
+    // ---- end r4.6 audit export ----
     /// `mcp` / `daemon`: a policy file was given (already merged into `allow`, `deny`, `ask` and `risky`).
     pub policy_file: Option<String>,
     // ---- R4.1 policy v2 and hot reload ----
@@ -375,6 +400,8 @@ USAGE:
   deskhand daemon [--socket <path>] [--audit <path>]
                   [--otel-endpoint <url> [--otel-insecure-remote] [--otel-interval SECONDS]]
   deskhand audit [--audit <path>] [--follow | --verify]
+  deskhand audit export [--audit <path>] [--format jsonl|csv] [--from-seq N] [--to-seq N]
+                        [--since TS] [--until TS] [--out <file>] [--proof <file>] [--allow-broken] [--force] [--json]
   deskhand top [--once] [--interval SECONDS] [--daemon | --socket <path>] [--json]
   deskhand daemon ... [--plugins <dir> [--grant name=read_tree,act]...]
   deskhand plugin list [--plugins <dir> | --daemon]
@@ -386,6 +413,7 @@ USAGE:
                [--taint-guard off|warn|enforce [--taint-trust a,b] [--taint-untrusted a,b]]
                [--shadow-risky deny] [--shadow-taint enforce] [--shadow-allow a,b] [--shadow-deny a,b]
                [--secrets-file path] [--secret-bind name=App1,App2]
+               [--elicit-approvals [--audit <path>]]
                [--policy-file path] [--ask a,b] [--ask-sites a.com,b.org] [--ask-actions type_text,press_key] [--approval-ttl SECONDS]
                [--foreground block|ask|allow]
   deskhand shadow-report [--audit <path>]
@@ -449,8 +477,13 @@ OPTIONS:
                    until it is fixed (see docs/policy.md). It must be writable by its owner only
   --no-policy-reload `mcp`/`daemon`: read --policy-file once at startup and never again (changes need a restart)
   --approver m     `daemon`: who decides an `ask`. socket (default): any connection with no session, e.g. `deskhand approvals approve`.
+                   notify: post an OS notification when an action parks (cannot approve by itself; socket decisions stay open)
                    prompt: the daemon shows a dialog on screen (macOS) and a decision sent over the socket is refused
                    auth: the same, but the person proves who they are with Touch ID or the account password (macOS): a program cannot click through that
+  --elicit-approvals
+                   `mcp`: put a request an `ask` rule holds to the agent's own MCP client (form elicitation), if it
+                   supports that. OFF by default: the agent's host answers, so it protects nothing when the host is the
+                   agent. In-process it needs --audit <path> (every decision is written there first); see docs/trust.md
   --approval-ttl N `mcp`/`daemon`: seconds a request waits for a person, and an approval stays usable (default 120)
   --watch          approvals: print each new request as it arrives (with --count N or --for SECONDS to stop by itself)
   --yes            approvals approve: do not ask for a y first (required when stdin is not a terminal)
@@ -503,6 +536,14 @@ OPTIONS:
   --audit-keep N   daemon: keep only the newest N rotated audit files and DELETE older ones (default 0: keep every file)
   --follow         audit: print the newest records, then each new one as it is written
   --verify         audit: check the hash chain across all rotated files; exit 1 if it is broken.
+  --format f       audit export: jsonl (default, verbatim lines) or csv (formula-neutralized text columns)
+  --from-seq N, --to-seq N
+                   audit export: inclusive sequence-number range
+  --since TS, --until TS
+                   audit export: inclusive time window (Unix epoch ms or UTC ISO-8601, e.g. 2026-12-23T00:00:00Z)
+  --proof <file>   audit export: write the JSON chain proof (first/last hash, head hash, integrity) to a file
+  --allow-broken   audit export: export even when the hash chain is broken (flagged in the proof and stderr)
+  --force          audit export: replace an --out or --proof file that already exists (refused without it)
                    replay: after each step compare the read-back and the re-read tree with the recording
   --allow-coordinates
                    replay: also replay pointer steps aimed at a raw screen point (never found again, so off by default)
@@ -646,6 +687,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     let mut approval_ttl_ms: Option<u64> = None;
     let mut approver_prompt = false;
     let mut approver_auth = false;
+    let mut approver_notify = false;
+    let mut elicit_approvals = false;
+    let mut export_format: Option<String> = None;
+    let mut from_seq: Option<u64> = None;
+    let mut to_seq: Option<u64> = None;
+    let mut since: Option<String> = None;
+    let mut until: Option<String> = None;
+    let mut proof: Option<String> = None;
+    let mut allow_broken = false;
+    let mut force = false;
     let mut policy_file: Option<String> = None;
     let mut watch_flag = false;
     let mut yes = false;
@@ -711,11 +762,21 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--ask-sites" => ask.sites.extend(list(it.next().ok_or("--ask-sites needs a value")?)),
             "--ask-actions" => ask.actions.extend(list(it.next().ok_or("--ask-actions needs a value")?)),
             "--approver" => match it.next().ok_or("--approver needs a value")?.as_str() {
-                "prompt" => { approver_prompt = true; approver_auth = false; }
-                "auth" => { approver_prompt = true; approver_auth = true; }
-                "socket" => { approver_prompt = false; approver_auth = false; }
-                other => return Err(format!("--approver takes socket, prompt or auth, not {other:?}")),
+                "prompt" => { approver_prompt = true; approver_auth = false; approver_notify = false; }
+                "auth" => { approver_prompt = true; approver_auth = true; approver_notify = false; }
+                "notify" => { approver_prompt = false; approver_auth = false; approver_notify = true; }
+                "socket" => { approver_prompt = false; approver_auth = false; approver_notify = false; }
+                other => return Err(format!("--approver takes socket, notify, prompt or auth, not {other:?}")),
             },
+            "--format" => export_format = Some(it.next().ok_or("--format needs jsonl or csv")?.clone()),
+            "--from-seq" => from_seq = Some(positive::<u64>(it.next(), "--from-seq")?),
+            "--to-seq" => to_seq = Some(positive::<u64>(it.next(), "--to-seq")?),
+            "--since" => since = Some(it.next().ok_or("--since needs a timestamp")?.clone()),
+            "--until" => until = Some(it.next().ok_or("--until needs a timestamp")?.clone()),
+            "--proof" => proof = Some(it.next().ok_or("--proof needs a path")?.clone()),
+            "--allow-broken" => allow_broken = true,
+            "--force" => force = true,
+            "--elicit-approvals" => elicit_approvals = true,
             "--approval-ttl" => approval_ttl_ms = Some(positive::<u64>(it.next(), "--approval-ttl")?.saturating_mul(1000)),
             "--policy-file" => {
                 if policy_file.is_some() { return Err("--policy-file is given twice".into()); }
@@ -878,7 +939,11 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         },
         Some("replay") => { need(2, "deskhand replay <trace.jsonl> [--dry-run] [--verify] [--no-stop-on-diverge] [--speed N] [--json] [--html out.html]")?; Command::Replay { file: pos[1].clone() } }
         Some("view") => { need(2, "deskhand view <trace.jsonl|audit.jsonl> [--out file.html]")?; Command::View { file: pos[1].clone() } }
-        Some("audit") => { need(1, "deskhand audit [--audit <path>] [--follow | --verify | --shadow]")?; Command::Audit }
+        Some("audit") => match pos.get(1).map(String::as_str) {
+            None => Command::Audit,
+            Some("export") if pos.len() == 2 => Command::AuditExport,
+            _ => return Err("usage: deskhand audit [--audit <path>] [--follow | --verify | --shadow] | deskhand audit export [--audit <path>] [--format jsonl|csv] [--from-seq N] [--to-seq N] [--since TS] [--until TS] [--out <file>] [--proof <file>] [--allow-broken] [--force]".into()),
+        },
         Some("top") => { need(1, "deskhand top [--once] [--interval SECONDS] [--daemon | --socket <path>]")?; Command::Top }
         // the shadow-rule summary: `audit --shadow` by another name (wave 2)
         Some("shadow-report") => { need(1, "deskhand shadow-report [--audit <path>]")?; shadow_report = true; Command::Audit }
@@ -1032,8 +1097,12 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if duration_secs.is_some() && !is_record {
         return Err("--duration only applies to `record`".into());
     }
-    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) && !(out.is_some() && !include_text && (from_trace || is_record || renders)) {
-        return Err("--out and --include-text only apply to `view` (and --out to `leaderboard render`)".into());
+    let is_audit_export = command == Command::AuditExport;
+    if (out.is_some() || include_text) && !matches!(command, Command::View { .. }) && !(out.is_some() && !include_text && (from_trace || is_record || renders || is_audit_export)) {
+        return Err("--out and --include-text only apply to `view` (and --out to `leaderboard render`, `audit export`, `record` and `recipe from-trace`)".into());
+    }
+    if (export_format.is_some() || from_seq.is_some() || to_seq.is_some() || since.is_some() || until.is_some() || proof.is_some() || allow_broken || force) && !is_audit_export {
+        return Err("--format, --from-seq, --to-seq, --since, --until, --proof, --allow-broken and --force only apply to `audit export`".into());
     }
     if clipboard != deskhand_core::ClipboardMode::Off && !command.acts() && !matches!(command, Command::Policy { .. }) {
         return Err("--clipboard only applies to `mcp`, `daemon` and `recipe run`".into());
@@ -1114,8 +1183,14 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if (count.is_some() || for_secs.is_some()) && matches!(command, Command::Approvals { ref op } if *op != ApprovalsOp::Watch) {
         return Err("--count and --for only apply to `approvals --watch`".into());
     }
-    if approver_prompt && command != Command::Daemon {
-        return Err("--approver prompt and --approver auth only apply to `daemon`".into());
+    if elicit_approvals && command != Command::Mcp {
+        return Err("--elicit-approvals only applies to `mcp`".into());
+    }
+    if elicit_approvals && !(daemon || socket.is_some()) && audit.is_none() {
+        return Err("--elicit-approvals in an in-process `deskhand mcp` needs --audit <path>: every decision the MCP client makes is written there first (with `--daemon`, the daemon's log has them)".into());
+    }
+    if (approver_prompt || approver_notify) && command != Command::Daemon {
+        return Err("--approver notify, --approver prompt and --approver auth only apply to `daemon`".into());
     }
     if foreground.is_some() && !matches!(command, Command::Mcp | Command::Daemon | Command::Policy { .. }) {
         return Err("--foreground only applies to `mcp` and `daemon`".into());
@@ -1207,7 +1282,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     if evalopts.real_apps && evalopts.llm {
         return Err("--real-apps and --llm are two suites: run them one at a time".into());
     }
-    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, policy_file, policy_flags, capabilities, policy_version, policy_hash, no_policy_reload, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
+    let cli = Cli { command, evalopts, json, metrics, allow, deny, socket, daemon, fake, audit, audit_max_bytes, audit_keep, record, follow, verify, kinds, count, for_secs, duration_secs, schedule_dir, trigger_dir, traces, browser_bridge, browser, extension_ids, dir, bridge, bridge_hosts, host_dir, allow_sites, deny_sites, upload_dirs, allow_all_sites, allow_private_network, plugins, grants, self_heal, no_self_heal, focus_settle_ms, restore_focus, no_restore_focus, no_indicator, clipboard, risky, budgets, foreground: foreground.unwrap_or_default(), full, taint, shadow, shadow_report, secrets_file, secret_binds, ask, approval_ttl_ms, approver_prompt, approver_auth, approver_notify, elicit_approvals, export_format, from_seq, to_seq, since, until, proof, allow_broken, force, policy_file, policy_flags, capabilities, policy_version, policy_hash, no_policy_reload, yes, params, trust_project_recipes, allow_quit, recipe_dirs, recipe_name, recipe_app, keep_ids, out, include_text, dry_run, stop_on_diverge, speed, html, live, allow_coordinates, once, interval_secs, otel_endpoint, otel_insecure_remote, otel_interval_secs };
     if cli.remote() && (cli.allow.is_some() || !cli.deny.is_empty() || !cli.ask.is_empty() || cli.policy_file.is_some() || cli.approval_ttl_ms.is_some()) && cli.command != Command::Daemon {
         return Err("policy is set by the daemon: pass --allow/--deny/--ask/--policy-file to `deskhand daemon`".into());
     }
@@ -1971,5 +2046,40 @@ mod tests {
         assert!(p("daemon --otel-interval 0").is_err());
         assert!(p("mcp --otel-endpoint http://127.0.0.1:4318").is_err());
         assert!(p("tree TextEdit --otel-insecure-remote").is_err());
+    }
+
+    #[test]
+    fn approver_notify_and_audit_export_flags_parse_and_validate() {
+        let d = p("daemon --ask Mail --approver notify").unwrap();
+        assert!(d.approver_notify && !d.approver_prompt && !d.approver_auth);
+        assert!(p("mcp --approver notify").is_err());
+
+        // elicitation is opt-in, for `mcp` only, and in-process it needs an audit log
+        assert!(!p("mcp --fake").unwrap().elicit_approvals);
+        assert!(p("mcp --fake --elicit-approvals --audit /tmp/a.jsonl").unwrap().elicit_approvals);
+        assert!(p("mcp --daemon --elicit-approvals").unwrap().elicit_approvals);
+        let e = p("mcp --fake --elicit-approvals").unwrap_err();
+        assert!(e.contains("--audit"), "{e}");
+        assert!(p("daemon --elicit-approvals").is_err());
+
+        let e = p("audit export --audit /tmp/a.jsonl --format csv --from-seq 2 --to-seq 9 --since 1000 --until 2026-12-23T00:00:00Z --out /tmp/out.csv --proof /tmp/p.json --allow-broken --force --json").unwrap();
+        assert_eq!(e.command, Command::AuditExport);
+        assert_eq!(e.export_format.as_deref(), Some("csv"));
+        assert_eq!((e.from_seq, e.to_seq), (Some(2), Some(9)));
+        assert_eq!((e.since.as_deref(), e.until.as_deref()), (Some("1000"), Some("2026-12-23T00:00:00Z")));
+        assert_eq!(e.out.as_deref(), Some("/tmp/out.csv"));
+        assert_eq!(e.proof.as_deref(), Some("/tmp/p.json"));
+        assert!(e.allow_broken && e.force && e.json);
+        assert!(!p("audit export --out /tmp/o.jsonl").unwrap().force, "replacing a file is asked for, never the default");
+        for bad in [
+            "audit --format csv",
+            "audit export --from-seq 0",
+            "audit export extra",
+            "tree TextEdit --allow-broken",
+            "tree TextEdit --proof /tmp/p.json",
+            "tree TextEdit --force",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 }

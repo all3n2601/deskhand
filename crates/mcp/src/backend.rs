@@ -39,6 +39,33 @@ pub trait Backend: Api {
     fn tool_call(&mut self, name: &str, arguments: &Value) -> Option<ToolResult> where Self: Sized {
         tools::call(self, name, arguments)
     }
+
+    /// Current wall-clock time in ms matching `ApprovalNotice::expires_ms`.
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Whether MCP elicitation is active for this session.
+    fn elicitation_active(&self) -> bool { false }
+
+    /// Mark the in-process backend as having an elicitation approver connected.
+    fn enable_elicitation_approver(&mut self) -> Result<(), ErrorCode> { Err(ErrorCode::Unsupported) }
+
+    /// Apply a decision from MCP elicitation to an in-process backend.
+    fn decide_elicitation(&mut self, _id: &str, _approve: bool) -> Result<deskhand_core::ApprovalView, ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
+
+    /// Ask the connected MCP client to approve or deny a parked action.
+    fn elicit_approval(&mut self, _notice: &deskhand_core::ApprovalNotice) -> crate::elicitation::ElicitResolution {
+        crate::elicitation::ElicitResolution::Fallback
+    }
+
+    /// Record that an elicitation-approved action completed its single retry.
+    fn note_elicitation_used(&mut self, _id: &str, _ok: bool) {}
 }
 
 /// In-process backend: an `Engine` with no daemon (so no sessions, leases or audit log).
@@ -65,6 +92,14 @@ impl<P: Platform> Api for Local<P> {
 
 impl<P: Platform> Backend for Local<P> {
     fn refs(&mut self) -> &mut RefTable { &mut self.0.refs }
+    fn now_ms(&self) -> u64 { self.0.wall_now_ms() }
+    fn enable_elicitation_approver(&mut self) -> Result<(), ErrorCode> {
+        self.0.set_approver_present(true);
+        Ok(())
+    }
+    fn decide_elicitation(&mut self, id: &str, approve: bool) -> Result<deskhand_core::ApprovalView, ErrorCode> {
+        self.0.decide_approval(id, approve, crate::elicitation::ELICITATION_CLIENT)
+    }
     fn watch(&mut self, app: &str, kinds: Option<Vec<EventKind>>, max: usize, window: Duration)
         -> Result<Vec<Event>, ErrorCode> {
         self.0.check_read(app)?; // the app policy and the `read` capability (R4.1)

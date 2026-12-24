@@ -245,15 +245,36 @@ impl Client {
     /// The requests waiting for a person (or every one still kept, with `all`) after `since`, for an approver. Only a
     /// connection with no session may ask (`connect_bare`): the daemon refuses an agent's, and logs it. The first
     /// such call registers this connection as an approver for as long as it stays open. `client` is a label for
-    /// the audit log (`cli`, `menubar`), never trusted.
+    /// the audit log (`cli`, `menubar`, `mcp-elicitation`), never trusted.
     pub fn approvals_list(&mut self, since: Option<u64>, all: bool, client: &str) -> Result<Vec<ApprovalView>, ErrorCode> {
-        let v = self.call("approvals.list", json!({"since": since, "all": all, "client": client}))?;
-        serde_json::from_value(v["approvals"].clone()).map_err(|_| ErrorCode::Unavailable)
+        self.approvals_list_info(since, all, client).map(|(v, _)| v)
+    }
+
+    /// `approvals_list`, also returning whether the daemon is in prompt/auth-only mode (socket decisions refused).
+    pub fn approvals_list_info(&mut self, since: Option<u64>, all: bool, client: &str) -> Result<(Vec<ApprovalView>, bool), ErrorCode> {
+        self.approvals_list_for(since, all, client, None)
+    }
+
+    /// `approvals_list_info`; on the call that attaches this connection as an approver, `for_session` makes it an approver
+    /// for that one session only (MCP elicitation): it may list and decide that session's requests and no other's, and it
+    /// lets only that session's `ask` park.
+    pub fn approvals_list_for(&mut self, since: Option<u64>, all: bool, client: &str, for_session: Option<&str>) -> Result<(Vec<ApprovalView>, bool), ErrorCode> {
+        let v = self.call("approvals.list", json!({"since": since, "all": all, "client": client, "for_session": for_session}))?;
+        let prompt_only = v["prompt_only"].as_bool().unwrap_or(false);
+        let list = serde_json::from_value(v["approvals"].clone()).map_err(|_| ErrorCode::Unavailable)?;
+        Ok((list, prompt_only))
     }
 
     /// A person's decision on one request, final. See `approvals_list` for who may call it.
     pub fn approvals_decide(&mut self, id: &str, approve: bool, client: &str) -> Result<ApprovalView, ErrorCode> {
-        let v = self.call("approvals.decide", json!({"id": id, "decision": if approve { "approve" } else { "deny" }, "client": client}))?;
+        self.approvals_decide_with_reason(id, approve, client, None)
+    }
+
+    /// `approvals_decide`, optionally recording a sanitized human reason in the audit log.
+    pub fn approvals_decide_with_reason(&mut self, id: &str, approve: bool, client: &str, reason: Option<&str>) -> Result<ApprovalView, ErrorCode> {
+        let mut params = json!({"id": id, "decision": if approve { "approve" } else { "deny" }, "client": client});
+        if let Some(r) = reason { params["reason"] = json!(r); }
+        let v = self.call("approvals.decide", params)?;
         serde_json::from_value(v).map_err(|_| ErrorCode::Unavailable)
     }
 

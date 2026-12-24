@@ -52,9 +52,14 @@ pub fn describe_for_person(raw: &str) -> String {
     let lower: String = v.chars().take(7).collect::<String>().to_ascii_lowercase();
     if lower == "mailto:" {
         let to = v[7..].split(['?', '#']).next().unwrap_or("");
-        return format!("a mail link to {}", crate::shown(to));
+        return format!("a mail link to {}", crate::quote(to));
     }
-    if v.starts_with('/') { return format!("the file {}", crate::shown(v)); }
+    // a path of any kind (`/x`, `~/x`, `C:\x`, `\\server\share\x`), always quoted, even when quoting changes nothing: a
+    // value with spaces is then one value to a reader that strips quoted values (an OS notification), not words that look
+    // like the summary's own. A web address, a `file:` link and any other scheme keep their own words (`scheme_of` takes a
+    // one-letter "scheme" for what is a drive letter, so it is a path here)
+    let addressed = lower.starts_with("http://") || lower.starts_with("https:") || lower.starts_with("file:") || scheme_of(v).is_some_and(|s| s.len() > 1);
+    if !addressed { return format!("the file {}", crate::quote(v)); }
     describe_raw(v)
 }
 
@@ -281,8 +286,14 @@ mod tests {
         assert!(matches!(resolve("~", "/", there), Err(Refusal::Invalid(_))));
         assert_eq!(describe_raw("file:///Users/me/secret-plans/q3.pdf"), "a file");
         assert_eq!(describe_raw("https://a.test/p?token=SECRET"), "https://a.test");
-        assert_eq!(describe_for_person("mailto:ann@b.test?subject=hi&body=secret"), "a mail link to ann@b.test");
-        assert_eq!(describe_for_person("/Users/me/plans/q3.pdf"), "the file /Users/me/plans/q3.pdf");
+        assert_eq!(describe_for_person("mailto:ann@b.test?subject=hi&body=secret"), "a mail link to \"ann@b.test\"");
+        assert_eq!(describe_for_person("/Users/me/plans/q3.pdf"), "the file \"/Users/me/plans/q3.pdf\"");
+        // every kind of path is quoted whole, Windows ones too (a drive letter is not a scheme here)
+        assert_eq!(describe_for_person(r"C:\Users\Ann\Bank Statements"), r#"the file "C:\\Users\\Ann\\Bank Statements""#);
+        assert_eq!(describe_for_person(r"\\server\share\Q3"), r#"the file "\\\\server\\share\\Q3""#);
+        assert_eq!(describe_for_person("~/Notes/Plan"), r#"the file "~/Notes/Plan""#);
+        assert_eq!(describe_for_person("file:///Users/me/x.pdf"), "a file");
+        assert_eq!(describe_for_person("https://bank.example/a?b=c"), describe_raw("https://bank.example/a?b=c"));
         assert_eq!(describe_for_person("https://a.test/p?token=SECRET#x"), "https://a.test");
     }
 

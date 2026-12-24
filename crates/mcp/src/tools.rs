@@ -1311,11 +1311,42 @@ fn run_steps<B: Backend>(b: &mut B, arguments: &Value) -> ToolResult {
 
 /// Run a tool. An optional `approval_id` in the arguments (the id from an earlier `approval_required`) names the
 /// approval the action is a retry of; it is handed to the backend for that one call and never kept (r4.2 approvals).
+/// When MCP form-mode elicitation is active and an action parks on `ask`, ask the client to approve or deny it;
+/// on approval, retry this exact call once bound to `notice.id`.
 pub fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<ToolResult> {
+    let has_id = arguments.get("approval_id").is_some();
     b.set_approval_id(arguments.get("approval_id").and_then(Value::as_str).map(String::from));
     let r = call_tool(b, name, arguments);
     b.set_approval_id(None);
-    r
+    if has_id || name == "run_steps" || !b.elicitation_active() {
+        return r;
+    }
+    let res = r?;
+    if !res.is_error || !res.text.contains("approval_required") {
+        return Some(res);
+    }
+    let Some(notice) = b.approval_notice() else {
+        return Some(res);
+    };
+    match b.elicit_approval(&notice) {
+        crate::elicitation::ElicitResolution::Fallback => Some(res),
+        crate::elicitation::ElicitResolution::Denied(msg) | crate::elicitation::ElicitResolution::Expired(msg) => {
+            Some(ToolResult::err(msg))
+        }
+        crate::elicitation::ElicitResolution::Approved => {
+            let mut retry_args = arguments.clone();
+            if let Some(obj) = retry_args.as_object_mut() {
+                obj.insert("approval_id".into(), Value::String(notice.id.clone()));
+            }
+            b.set_approval_id(Some(notice.id.clone()));
+            let retry = call_tool(b, name, &retry_args);
+            b.set_approval_id(None);
+            if let Some(ref tr) = retry {
+                b.note_elicitation_used(&notice.id, !tr.is_error);
+            }
+            retry
+        }
+    }
 }
 
 fn call_tool<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Option<ToolResult> {

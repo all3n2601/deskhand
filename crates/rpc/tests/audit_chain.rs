@@ -514,3 +514,24 @@ fn follow_prints_only_whole_lines() {
     t.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_second_writer_on_the_same_log_is_refused_so_the_chain_cannot_fork() {
+    let d = dir("one-writer");
+    let log = d.join("a.jsonl");
+    let mut first = FileLog::open(&log).unwrap();
+    let e = FileLog::open(&log).err().expect("a second writer must be refused");
+    assert!(e.contains("already being written"), "{e}");
+    // the first writer goes on, and the chain holds
+    first.append(deskhand_core::NewEntry { ts_ms: 1, session: "s".into(), event: "e".into(), app: None, detail: None, result: "ok".into() }).unwrap();
+    drop(first);
+    // the lock went with the writer: the next one opens and continues the same chain
+    let mut again = FileLog::open(&log).unwrap();
+    again.append(deskhand_core::NewEntry { ts_ms: 2, session: "s".into(), event: "e".into(), app: None, detail: None, result: "ok".into() }).unwrap();
+    drop(again);
+    assert!(verify_audit_chain(&log).unwrap().broken.is_none());
+    // the lock file is hidden and not one of the log's files
+    assert!(d.join(".a.jsonl.lock").exists());
+    assert!(!std::fs::read_dir(&d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("a.jsonl.")));
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -3100,6 +3100,9 @@ impl<P: Platform> Engine<P> {
     pub fn with_tab_cache_ms(mut self, ms: u64) -> Self { self.tab_cache_ms = ms; self }
     pub fn set_approver_present(&mut self, present: bool) { self.approver_present = present; }
 
+    /// The engine's current wall-clock time in ms (matches `ApprovalNotice::expires_ms`).
+    pub fn wall_now_ms(&self) -> u64 { self.clock.now_ms() }
+
     /// The approval id the agent names for its next action (and only that one), if it names one.
     pub fn set_approval_id(&mut self, id: Option<String>) { self.presented_approval = id; }
 
@@ -3461,7 +3464,7 @@ impl<P: Platform> Engine<P> {
 
     fn describe_tab(t: &crate::TabInfo) -> Option<(String, Option<String>)> {
         let host = t.url.as_deref().and_then(crate::sites::host_of);
-        Some((format!("{} on {}", t.title.as_deref().map_or("(no title shown)".to_string(), |x| approvals::head_quoted(x, 100)), host.clone().unwrap_or_else(|| "an address that is not shown".into())), host))
+        Some((format!("{} on {}", t.title.as_deref().map_or("(no title shown)".to_string(), |x| approvals::head_quoted(x, 100)), host.as_deref().map_or_else(|| "an address that is not shown".into(), crate::quote)), host))
     }
 
     fn ask_capability_gate(&mut self, req: &Capability, why: String, presented: Option<String>) -> Result<(), ErrorCode> {
@@ -3471,7 +3474,7 @@ impl<P: Platform> Engine<P> {
             Capability::Browser { app, op: crate::BrowserOp::UploadFile { .. } | crate::BrowserOp::RequestCredentials { .. } } => Some(self.current_tab_description(app)),
             // a file chosen in a browser's panel goes to the page the panel belongs to: the approval names it and is good for that page only
             Capability::FilePickerChoose { app, picker_id, path: Some(_), .. } => match self.platform.picker_page(app, picker_id) {
-                crate::PickerPage::Page(u) => crate::sites::host_of(&u).map(|h| Some((format!("a page on {h}"), Some(h)))),
+                crate::PickerPage::Page(u) => crate::sites::host_of(&u).map(|h| Some((format!("a page on {}", crate::quote(&h)), Some(h)))),
                 _ => None,
             },
             _ => None,

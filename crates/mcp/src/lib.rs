@@ -15,6 +15,7 @@ pub fn set_credentials_pace(divisor: u32) { browser_tools::CREDENTIALS_PACE_DIVI
 mod conditions;
 mod custom_select;
 mod desktop_tools;
+mod elicitation;
 mod form_fill;
 mod media_tools;
 mod protocol;
@@ -27,5 +28,10 @@ mod window_tools;
 // ---- end wave3/windows ----
 
 pub use backend::{Backend, Local};
+pub use elicitation::{
+    build_request as build_elicitation_request, client_supports_form as client_supports_form_elicitation,
+    cut_middle as cut_elicitation_summary, parse_response as parse_elicitation_response, ApprovalDecider,
+    ElicitConfig, ElicitMode, ElicitOutcome, ElicitResolution, RemoteDecider, ELICITATION_CLIENT, MAX_SUMMARY_CHARS,
+};
 pub use tools::{call as call_tool, check_steps, ToolResult, MAX_STEPS, STEP_TOOLS};
-pub use protocol::{handle, serve_stdio, serve_stdio_with, MAX_LINE, SUPPORTED_VERSIONS};
+pub use protocol::{handle, serve_stdio, serve_stdio_eliciting, serve_stdio_eliciting_with, serve_stdio_with, MAX_LINE, SUPPORTED_VERSIONS};
