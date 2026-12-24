@@ -732,7 +732,7 @@ Daemon probe with a temporary trace in the helper (epoch ms, `[NSApp isActive]`)
 
 Visual check: a screen capture while the fixed helper showed a pill ("deskhand is using TextEdit - press Esc twice to stop", bottom right of the main display) and a pointer click overlay (blue arrow at the requested point): both drawn under policy Prohibited on this Mac (debug build, one display, standalone helper fed `B`/`P` lines). Not measured: full-screen Spaces, a second Space, Stage Manager, other macOS versions.
 
-The helper now checks what `setActivationPolicy:` answered and reads `activationPolicy` back; if it is not background only, it writes a line to standard error and exits with code 3 before any panel exists (no pill rather than a front steal).
+The helper now reads `activationPolicy` back after setting it; if it is not background only, it writes a line to standard error and exits with code 3 before any panel exists (no pill rather than a front steal). Measured on this Mac: `setActivationPolicy:` with prohibited answers NO although the read-back is 2 and Launch Services lists the helper as `BackgroundOnly`, so the answer is only reported, never trusted on its own (a first version that required YES drew no pill at all).
 
 Not measured: why only the daemon-spawned helper was activated (the parent process and process group differ from a hand run); a release build; another macOS version.
 

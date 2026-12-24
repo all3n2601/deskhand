@@ -28,10 +28,12 @@ pub const HELPER_ARG: &str = "indicator-helper";
 const HELPER_ACTIVATION_POLICY: isize = 2;
 
 /// Whether the helper may draw, from what `setActivationPolicy:` answered and the `activationPolicy` read back after it: `None` to go
-/// on, or the exit code to stop with before any panel exists. No pill is better than a pill whose process could take the front.
+/// on, or the exit code to stop with before any panel exists. No pill is better than a pill whose process could take the front. The
+/// read-back decides: measured on macOS, `setActivationPolicy:` answers NO for prohibited even though the policy is then prohibited
+/// (read back 2, Launch Services type "BackgroundOnly"), so its answer is only reported.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn policy_refusal(accepted: bool, read_back: isize) -> Option<i32> {
-    if accepted && read_back == HELPER_ACTIVATION_POLICY { None } else { Some(3) }
+fn policy_refusal(_accepted: bool, read_back: isize) -> Option<i32> {
+    if read_back == HELPER_ACTIVATION_POLICY { None } else { Some(3) }
 }
 
 /// How long the pill stays after the last call ended well.
@@ -473,7 +475,7 @@ mod mac {
             let accepted = send!(bool; app, "setActivationPolicy:", HELPER_ACTIVATION_POLICY => isize);
             let read_back = send!(isize; app, "activationPolicy");
             if let Some(code) = policy_refusal(accepted, read_back) {
-                eprintln!("deskhand indicator-helper: the activation policy is {read_back}, not background only ({HELPER_ACTIVATION_POLICY}): no pill is drawn");
+                eprintln!("deskhand indicator-helper: the activation policy is {read_back} (the set answered {accepted}), not background only ({HELPER_ACTIVATION_POLICY}): no pill is drawn");
                 objc_autoreleasePoolPop(outer);
                 return code;
             }
@@ -605,7 +607,7 @@ mod tests {
         // NSApplicationActivationPolicyProhibited; accessory (1) let the system activate the helper when its first panel went up
         assert_eq!(HELPER_ACTIVATION_POLICY, 2);
         assert_eq!(policy_refusal(true, 2), None, "set and read back as prohibited: draw");
-        assert_eq!(policy_refusal(false, 2), Some(3), "the set was refused");
+        assert_eq!(policy_refusal(false, 2), None, "macOS answers NO for prohibited yet applies it: the read-back decides");
         assert_eq!(policy_refusal(true, 1), Some(3), "accessory read back: could be activated");
         assert_eq!(policy_refusal(true, 0), Some(3), "regular read back");
         assert_eq!(policy_refusal(false, 0), Some(3));
