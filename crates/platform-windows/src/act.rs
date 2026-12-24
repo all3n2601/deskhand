@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn typing_in_the_middle_of_a_classic_edit_in_the_background_inserts_at_the_caret() {
-        let mut m = background_mock();
+        let m = background_mock();
         m.items.lock().unwrap()[NATIVE_EDIT] = Item { native: true, selection: Some((1, 1)), ..edit("Name", "abc") };
         let p = UiaPlatform::new(m);
         focus(&p, NATIVE_EDIT);
