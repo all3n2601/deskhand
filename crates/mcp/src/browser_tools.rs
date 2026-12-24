@@ -404,7 +404,7 @@ pub(crate) fn call<B: Backend>(b: &mut B, name: &str, arguments: &Value) -> Opti
             let a: AppArg = match args(arguments) { Ok(a) => a, Err(e) => return Some(e) };
             match request(b, &a.app, BrowserOp::PageState) {
                 Ok(CapResult::PageState { debugger, dialog }) => ToolResult::ok(match (debugger, dialog) {
-                    (false, _) => "the debugger switch is off (or this browser has none): dialogs cannot be seen or answered. The person turns it on in the extension's options".into(),
+                    (false, _) => "the debugger switch is off, or this browser has no debugger (Firefox and Zen have none): dialogs cannot be seen or answered. In Chrome the person turns it on in the extension's options".into(),
                     (true, None) => "no dialog is open; the debugger switch is on".into(),
                     (true, Some(d)) => format!("dialog {} is open: {} {}", d.id, d.kind, quote_title(&d.message)),
                 }),

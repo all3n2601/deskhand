@@ -362,11 +362,58 @@ jobs:
             77) echo "::error::xframes.mjs SKIPPED (exit 77), but this job provides Node 22 and Chrome: treated as a failure"; exit 1 ;;
             *) echo "::error::xframes.mjs FAILED (exit $code)"; exit "$code" ;;
           esac
+      - name: The Firefox test's manifest plan never reaches the real home
+        run: node extension/test/firefox-safety.mjs
       - name: Not run here
         run: |
-          echo "extension/test/firefox.mjs: NOT RUN in CI. It needs a Firefox-family browser, the macOS native-messaging host directory and a built daemon (see its header); run it by hand."
+          echo "extension/test/firefox.mjs: runs in the firefox-extension job (real Firefox on Linux, throwaway HOME). Against Zen on macOS it is run by hand (docs/manual-tests.md)."
           echo "extension/test/xframes-live.mjs: NOT RUN in CI. It drives the real extension, native host and daemon in Chrome for Testing on macOS (see its header); run it by hand."
           echo "extension/test/viewer.mjs: runs inside cargo test (crates/trace/tests/viewer_browser.rs) on the Linux leg of the test job, where a skip also fails."
+
+  # The extension in a real Firefox (R6.5): Mozilla's build installed by setup-firefox (pinned by commit), the extension
+  # built for Firefox and installed as a temporary add-on over WebDriver BiDi, the real daemon and native host with HOME
+  # pointed at a throwaway directory (the manifest goes there, never into the runner's home), and fixtures on 127.0.0.1.
+  # firefox.mjs exits 77 when it finds no browser or build; DESKHAND_REQUIRE_FIREFOX=1 makes that a failure here.
+  firefox-extension:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # the current release, and the ESR line (the manifest's strict_min_version is 115)
+        firefox: [latest, latest-esr]
+    name: firefox-extension (${{ matrix.firefox }})
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      # The action is pinned by commit, but the Firefox it downloads is deliberately floating (latest / latest-esr, straight from
+      # Mozilla) and its checksum is not verified here: the point of this job is to catch a new Firefox breaking the extension.
+      # It runs headless against 127.0.0.1 fixtures with read-only permissions and no secrets.
+      - uses: browser-actions/setup-firefox@0bc507ddf224827e3b1af68e014d5e42ab93e795 # v1.7.2
+        id: firefox
+        with:
+          firefox-version: ${{ matrix.firefox }}
+      - name: Firefox
+        env:
+          FIREFOX_BIN: ${{ steps.firefox.outputs.firefox-path }}
+        run: |
+          echo "path: $FIREFOX_BIN"
+          "$FIREFOX_BIN" --version
+      - name: The manifest plan never reaches the real home
+        run: node extension/test/firefox-safety.mjs
+      - run: cargo build -p deskhand-cli --locked
+      - name: Extension, native host and daemon in a real headless Firefox
+        env:
+          FIREFOX_BIN: ${{ steps.firefox.outputs.firefox-path }}
+          DESKHAND_REQUIRE_FIREFOX: "1"
+        run: node extension/test/firefox.mjs
 
   # The npm launcher (npm/, unpublished) and the release scripts' tests: Node only, no network, no
   # dependencies, on the oldest and newest Node the launcher supports.
