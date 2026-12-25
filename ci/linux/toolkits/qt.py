@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""Qt 6 fixture for the toolkit matrix: the same widgets and names as gtk3.py, with QListWidget for the
-list and QTableWidget for the table (PyQt6 from apt). Qt 5 was tried and does not register on the bus in CI."""
+"""Qt fixture for the toolkit matrix: the same widgets and names as gtk3.py, with QListWidget for the
+list and QTableWidget for the table. PyQt6 by default; QT_API=pyqt5 runs the same window on Qt 5 (PyQt5), which
+did not register on the bus on Ubuntu 24.04 (docs/conformance.md)."""
 import os
 import sys
 
-from PyQt6.QtWidgets import (QApplication, QDialog, QLabel, QLineEdit, QListWidget, QPushButton, QTableWidget,
-                             QTableWidgetItem, QVBoxLayout, QWidget)
+if os.environ.get("QT_API") == "pyqt5":
+    from PyQt5.QtCore import QT_VERSION_STR
+    from PyQt5.QtWidgets import (QApplication, QDialog, QLabel, QLineEdit, QListWidget, QPushButton, QTableWidget,
+                                 QTableWidgetItem, QVBoxLayout, QWidget)
+else:
+    from PyQt6.QtCore import QT_VERSION_STR
+    from PyQt6.QtWidgets import (QApplication, QDialog, QLabel, QLineEdit, QListWidget, QPushButton, QTableWidget,
+                                 QTableWidgetItem, QVBoxLayout, QWidget)
 
-PASSWORD = QLineEdit.EchoMode.Password
+PASSWORD = getattr(QLineEdit, "Password", None) or QLineEdit.EchoMode.Password  # PyQt5 also has the unscoped name
 
 LIST_ROWS = int(os.environ.get("LIST_ROWS", "300"))
 TABLE_ROWS = int(os.environ.get("TABLE_ROWS", "200"))
 
+print(f"qt-version: {QT_VERSION_STR}", file=sys.stderr, flush=True)
 app = QApplication(sys.argv[:1])
 app.setApplicationName("deskhand-fixture")
 
@@ -75,4 +83,4 @@ widgets = (name, pw, status, save, scroll, opener, items) + ((table,) if TABLE_R
 for w in widgets:
     lay.addWidget(w)
 win.show()
-sys.exit(app.exec())
+sys.exit(app.exec() if hasattr(app, "exec") else app.exec_())

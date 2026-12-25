@@ -12,8 +12,15 @@ namespace Fixture
 {
     public sealed class MainWindow : Window
     {
-        const int ListRows = 300;
-        const int TableRows = 200;
+        // LIST_ROWS and TABLE_ROWS let bench/cache_bench.py time the same window at other sizes (R5.3); TABLE_ROWS=0 leaves the table out
+        static readonly int ListRows = Rows("LIST_ROWS", 300);
+        static readonly int TableRows = Rows("TABLE_ROWS", 200);
+
+        static int Rows(string name, int fallback)
+        {
+            int n;
+            return int.TryParse(Environment.GetEnvironmentVariable(name), out n) && n >= 0 ? n : fallback;
+        }
 
         public MainWindow()
         {
@@ -48,8 +55,8 @@ namespace Fixture
             save.Click += delegate { status.Text = "clicked"; };
             scroll.Click += delegate
             {
-                list.ScrollIntoView(rows[ListRows - 1]);
-                table.ScrollIntoView(cells[TableRows - 1]);
+                if (ListRows > 0) list.ScrollIntoView(rows[ListRows - 1]);
+                if (TableRows > 0) table.ScrollIntoView(cells[TableRows - 1]);
             };
             open.Click += async delegate
             {
@@ -57,7 +64,8 @@ namespace Fixture
                 await dialog.ShowAsync();
             };
 
-            foreach (UIElement c in new UIElement[] { name, password, status, buttons, list, table }) panel.Children.Add(c);
+            foreach (UIElement c in new UIElement[] { name, password, status, buttons, list }) panel.Children.Add(c);
+            if (TableRows > 0) panel.Children.Add(table);
             Content = panel;
         }
     }

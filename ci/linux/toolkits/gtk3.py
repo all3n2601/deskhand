@@ -6,6 +6,7 @@ One window with a name field, a password field, a status label, three buttons, a
 and a modal dialog. Every toolkit's fixture exposes the same names, so one driver checks them all.
 """
 import os
+import sys
 
 import gi
 
@@ -14,6 +15,7 @@ from gi.repository import GLib, Gtk  # noqa: E402
 
 GLib.set_prgname("deskhand-fixture")
 GLib.set_application_name("deskhand-fixture")
+print(f"gtk-version: {Gtk.get_major_version()}.{Gtk.get_minor_version()}.{Gtk.get_micro_version()}", file=sys.stderr, flush=True)
 
 LIST_ROWS = int(os.environ.get("LIST_ROWS", "300"))
 TABLE_ROWS = int(os.environ.get("TABLE_ROWS", "200"))

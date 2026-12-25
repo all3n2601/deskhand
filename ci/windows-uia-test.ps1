@@ -351,7 +351,9 @@ try {
         $passes = if ($env:CACHE_BENCH_PASSES) { $env:CACHE_BENCH_PASSES } else { "5" }
         $spawn = ('"{0}" --rows {{rows}}' -f $listFixture)
         # Measured on CI: cached 2.21x to 2.92x faster from 100 to 5,000 rows across runs (51440360212, 51447281634), 32 platform
-        # calls at every size. 1.6x still catches the 0.44x to 0.91x of the subtree request this replaced.
+        # calls at every size. 1.6x still catches the 0.44x to 0.91x of the subtree request this replaced. On a real Windows 11
+        # desktop (#185) the 100-row read was 1.48x to 1.63x in five runs (1.54x to 1.98x at 300 to 5,000), so 1.6x failed four
+        # runs in five there: below 300 rows the guard is 1.35x, which still catches that regression.
         python -u bench/cache_bench.py `
             --label winforms `
             --dh $dh `
@@ -361,6 +363,8 @@ try {
             --passes $passes `
             --settle-s 1 `
             --min-cached-speedup 1.6 `
+            --min-speedup-rows 300 `
+            --min-cached-speedup-below 1.35 `
             --max-call-growth-ratio 1.2 `
             --max-calls-300 40 `
             --max-calls-1000 40 `
