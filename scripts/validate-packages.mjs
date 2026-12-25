@@ -24,17 +24,31 @@
 //           Homebrew's own vendor folder (they stay). Only the trust list is kept in the temp folder. Prefer CI for this step. `--online` adds `--online` to
 //           the audit (it fetches the URLs, which only works for a real signed release, not for fixtures).
 //   winget  OPT-IN, needs winget.exe (Windows): `winget validate --manifest <generated folder>`.
+//   brew-install    OPT-IN, needs Homebrew and a REAL build: --checksums must be a folder holding a macOS zip made by
+//           scripts/release-macos.sh (package or sign) beside its .sha256. Generates the formula from it, points its URLs at
+//           that folder (file://), and in the same throwaway tap as `brew` runs `brew install`, `brew test`, the installed
+//           `deskhand recipe list`, `brew uninstall`; then a copy with a wrong sha256 must be refused. THIS INSTALLS A
+//           PACKAGE into the Homebrew prefix (uninstalled at the end); it refuses to run if a `deskhand` formula is already
+//           installed. Meant for CI.
+//   winget-install  OPT-IN, needs winget.exe, administrator rights and a REAL build: --checksums must hold the Windows
+//           zip made by scripts/release-unsigned.sh beside its .sha256. Serves that folder on 127.0.0.1, points the
+//           manifest's InstallerUrl at it, enables winget's LocalManifestFiles setting (disabled again at the end if this
+//           enabled it), runs `winget install --manifest`, the installed `deskhand recipe list`, `winget list`, then
+//           `winget uninstall --manifest` (or by name; if winget finds nothing, the portable package is removed BY HAND
+//           with a warning saying so); then a copy with a wrong InstallerSha256 must be refused for the hash (winget's
+//           code 0x8A150011). Installs a package for the current user (removed at the end); refuses to run if one with
+//           the same id is installed. Meant for CI.
 //
 // `--only brew` or `--only winget` on a machine without the tool FAILS (exit 1), so a CI job cannot go green by
 // checking nothing; `--skip-missing` turns that into a loud SKIP for a developer machine. Exit 0 when every selected
 // step passed or was skipped, 1 on any failure, 2 on bad arguments. No dependencies (Node 18+); `ruby` for gen/schema.
 import { readFileSync, realpathSync, readdirSync, mkdtempSync, mkdirSync, rmSync, existsSync, cpSync, writeFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawnSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
-import { parseYaml, rubyAvailable, DEFAULT_WINGET_ID } from "./gen-package-manifests.mjs";
+import { parseYaml, rubyAvailable, DEFAULT_WINGET_ID, REPO } from "./gen-package-manifests.mjs";
 import { validate } from "./lib/json-schema.mjs";
 import { createRequire } from "node:module";
 
@@ -48,6 +62,8 @@ const TAP_MARKER = ".deskhand-validate-packages";
 const WIN = process.platform === "win32";
 
 const STEPS = ["gen", "schema", "npm", "brew", "winget"];
+// Need a real build in --checksums and install packages: only ever run when named with --only, never by --all.
+const INSTALL_STEPS = ["brew-install", "winget-install"];
 const DEFAULT_STEPS = ["gen", "schema", "npm"];
 
 /** Runs a program; on Windows .cmd shims (npm) need a shell, so every argument is quoted there. */
@@ -316,10 +332,267 @@ function stepWinget(ctx) {
   return { status: "pass", lines };
 }
 
-const RUNNERS = { gen: stepGen, schema: stepSchema, npm: stepNpm, brew: stepBrew, winget: stepWinget };
+// ---- install steps: shared helpers ----
+const releaseUrlRe = (version) => new RegExp(`https://github\\.com/${REPO.replace("/", "\\/")}/releases/download/v${version.replace(/\./g, "\\.")}/([A-Za-z0-9._-]+)`, "g");
+
+/** The formula with every release URL pointed at the same file name in `dir` (file://). Throws if it names none. */
+export function localizeFormula(text, version, dir) {
+  let n = 0;
+  const out = text.replace(releaseUrlRe(version), (_, name) => { n++; return pathToFileURL(join(dir, name)).href; });
+  if (n === 0) throw new Error("the formula names no release URL to point at the local build");
+  return out;
+}
+
+/** The installer manifest with its InstallerUrl pointed at `base` + the same file name. Throws if it has none. */
+export function localizeInstaller(text, version, base) {
+  let n = 0;
+  const out = text.replace(releaseUrlRe(version), (_, name) => { n++; return `${base}/${name}`; });
+  if (n !== 1) throw new Error(`expected one release URL in the installer manifest, found ${n}`);
+  return out;
+}
+
+/**
+ * The release file matching `re` in `dir` and its checksum: it must exist beside its .sha256 and match it (a real
+ * build, not the fixture's made-up hashes). Returns { file, name } or throws.
+ */
+export function realArtifact(dir, re) {
+  const names = readdirSync(dir).filter((n) => re.test(n) && !n.endsWith(".sha256"));
+  if (names.length !== 1) throw new Error(`expected one file matching ${re} in ${dir}, found ${names.length} (run the release script's package step first)`);
+  const name = names[0];
+  const sumFile = join(dir, `${name}.sha256`);
+  if (!existsSync(sumFile)) throw new Error(`${name} has no ${name}.sha256 beside it`);
+  const want = readFileSync(sumFile, "utf8").trim().split(/\s+/)[0].toLowerCase();
+  const got = sha256(join(dir, name));
+  if (want !== got) throw new Error(`${name}: its .sha256 says ${want}, the file is ${got}`);
+  return { file: join(dir, name), name };
+}
+
+const WRONG_SHA = "0".repeat(63) + "1";
+
+// ---- step: brew-install ----
+function stepBrewInstall(ctx) {
+  const lines = [];
+  if (!has("brew")) return { status: "missing", lines: ["`brew` is not on PATH"] };
+  let art;
+  try { art = realArtifact(ctx.checksums, new RegExp(`^deskhand-${ctx.version.replace(/\./g, "\\.")}-macos(-unsigned)?\\.zip$`)); } catch (e) { return { status: "fail", lines: [e.message] }; }
+  lines.push(`local build: ${art.file} (matches its .sha256)`);
+  const out = join(ctx.work, "brew-install-out");
+  const g = generate(out, ctx.checksums, "brew");
+  if (!g.ok) return { status: "fail", lines: [...lines, "the generator failed:", g.log] };
+  let formulaText;
+  try { formulaText = localizeFormula(readFileSync(join(out, "Formula/deskhand.rb"), "utf8"), ctx.version, ctx.checksums); } catch (e) { return { status: "fail", lines: [...lines, e.message] }; }
+  lines.push("formula generated from the build's .sha256; its URLs point at the build folder (file://), nothing else changed");
+
+  const env = { ...brewEnv(), XDG_CONFIG_HOME: join(ctx.work, "brew-config") };
+  if (run("brew", ["list", "--formula", "deskhand"], { env }).status === 0) return { status: "fail", lines: [...lines, "a `deskhand` formula is already installed here: not touching it"] };
+  const repo = (tap) => run("brew", ["--repository", tap], { env });
+  const tapDir = repo(BREW_TAP).stdout.trim();
+  if (tapDir && existsSync(tapDir)) {
+    if (!existsSync(join(tapDir, TAP_MARKER))) return { status: "fail", lines: [...lines, `the tap ${BREW_TAP} already exists at ${tapDir} and was not made by this script: not touching it`] };
+    run("brew", ["untap", "--force", BREW_TAP], { env });
+  }
+  const mk = run("brew", ["tap-new", "--no-git", BREW_TAP], { env });
+  if (mk.status !== 0) return { status: "fail", lines: [...lines, "brew tap-new failed:", tail(mk.stderr || mk.stdout)] };
+  const dir = repo(BREW_TAP).stdout.trim();
+  const formula = `${BREW_TAP}/deskhand`;
+  const f = join(dir, "Formula/deskhand.rb");
+  let status = "pass";
+  const step = (args, opts = {}) => {
+    const r = run("brew", args, { env, timeout: 900_000, ...opts });
+    lines.push(`$ brew ${args.join(" ")}  ->  exit ${r.status}`);
+    return r;
+  };
+  try {
+    writeFileSync(join(dir, TAP_MARKER), "made by scripts/validate-packages.mjs; safe to delete\n");
+    mkdirSync(join(dir, "Formula"), { recursive: true });
+    writeFileSync(f, formulaText);
+    const trust = step(["trust", "--formula", formula]);
+    if (trust.status !== 0) { lines.push(tail(`${trust.stdout}${trust.stderr}`)); return { status: "fail", lines }; }
+    const inst = step(["install", "--formula", formula]);
+    lines.push(tail(`${inst.stdout}${inst.stderr}`, 25));
+    if (inst.status !== 0) return { status: "fail", lines };
+    const prefix = run("brew", ["--prefix", formula], { env }).stdout.trim();
+    for (const b of ["deskhand", "deskhand-browser-host"]) {
+      const ok = existsSync(join(prefix, "bin", b));
+      lines.push(`${ok ? "ok  " : "FAIL"} ${prefix}/bin/${b} installed`);
+      if (!ok) status = "fail";
+    }
+    const t = step(["test", formula]);
+    if (t.status !== 0) { status = "fail"; lines.push(tail(`${t.stdout}${t.stderr}`)); }
+    const brewBin = run("brew", ["--prefix"], { env }).stdout.trim();
+    const rl = run(join(brewBin, "bin/deskhand"), ["recipe", "list"]);
+    const rlOk = rl.status === 0 && rl.stdout.includes("calculator-compute");
+    lines.push(`$ ${brewBin}/bin/deskhand recipe list  ->  exit ${rl.status}${rlOk ? ", lists calculator-compute" : ""}`);
+    if (!rlOk) { status = "fail"; lines.push(tail(`${rl.stdout}${rl.stderr}`)); }
+    const un = step(["uninstall", "--formula", formula]);
+    if (un.status !== 0) status = "fail";
+    const gone = !existsSync(join(brewBin, "bin/deskhand"));
+    lines.push(`${gone ? "ok  " : "FAIL"} ${brewBin}/bin/deskhand is gone after the uninstall`);
+    if (!gone) status = "fail";
+
+    // Mutation check: the same formula with a wrong sha256 must be refused, or a green install proves nothing about the hash.
+    writeFileSync(f, formulaText.replace(/sha256 "[0-9a-f]{64}"/g, `sha256 "${WRONG_SHA}"`));
+    const bad = step(["install", "--formula", formula]);
+    const refused = bad.status !== 0 && /SHA-?256 mismatch|different checksum/i.test(`${bad.stdout}${bad.stderr}`);
+    lines.push(`mutation check, wrong sha256  ->  ${refused ? "refused with a SHA-256 mismatch" : "NOT refused: FAIL"}`);
+    if (!refused) { status = "fail"; lines.push(tail(`${bad.stdout}${bad.stderr}`)); }
+  } finally {
+    if (run("brew", ["list", "--formula", formula], { env }).status === 0) run("brew", ["uninstall", "--force", "--formula", formula], { env });
+    const cached = run("brew", ["--cache", "--formula", formula], { env }).stdout.trim();
+    if (cached && existsSync(cached)) rmSync(cached, { force: true });
+    const un = run("brew", ["untap", "--force", BREW_TAP], { env });
+    if (un.status !== 0 && existsSync(dir) && existsSync(join(dir, TAP_MARKER))) rmSync(dir, { recursive: true, force: true });
+    lines.push(`removed the local tap ${BREW_TAP} and the cached download`);
+  }
+  return { status, lines };
+}
+
+// ---- step: winget-install ----
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// A static file server for one folder on 127.0.0.1, run as a child process (this script is synchronous).
+const SERVE = `const http=require("http"),fs=require("fs"),path=require("path");const [dir,port]=process.argv.slice(1);
+http.createServer((q,r)=>{const n=decodeURIComponent(q.url.split("?")[0]).replace(/^\\/+/,"");
+if(!/^[A-Za-z0-9._-]+$/.test(n)){r.statusCode=404;return r.end();}const f=path.join(dir,n);
+fs.stat(f,(e,st)=>{if(e||!st.isFile()){r.statusCode=404;return r.end();}r.setHeader("Content-Length",st.size);r.setHeader("Content-Type","application/octet-stream");fs.createReadStream(f).pipe(r);});
+}).listen(Number(port),"127.0.0.1");setTimeout(()=>process.exit(0),1800000);`;
+
+function wingetSetting(name) {
+  const r = run("winget", ["settings", "export"]);
+  try { return JSON.parse(r.stdout).adminSettings?.[name]; } catch { return undefined; }
+}
+
+// winget's result codes (winget-cli's AppInstallerErrors.h) that this step judges by.
+export const WINGET_HASH_MISMATCH = 0x8a150011; // APPINSTALLER_CLI_ERROR_INSTALLER_HASH_MISMATCH
+export const WINGET_NO_PACKAGE_FOUND = 0x8a150014; // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
+
+/** Whether a `winget install` result is the installer-hash refusal (by its exit code or its message). */
+export function isHashRefusal(status, output) {
+  return status === WINGET_HASH_MISMATCH || (status !== 0 && /installer hash does not match/i.test(output));
+}
+
+/**
+ * Where winget keeps a portable package for the current user (winget-cli's portable installer): the command alias in
+ * Links, the extracted files under Packages\<id>_<source>, and an uninstall entry under HKCU named <id>_<source>.
+ */
+function portableLayout(id) {
+  const base = join(process.env.LOCALAPPDATA ?? "", "Microsoft", "WinGet");
+  const pkgRoot = join(base, "Packages");
+  const pkgDirs = existsSync(pkgRoot) ? readdirSync(pkgRoot).filter((n) => n.startsWith(`${id}_`)).map((n) => join(pkgRoot, n)) : [];
+  const arp = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+  const q = run("reg", ["query", arp, "/f", id, "/k"]);
+  const arpKeys = q.status === 0 ? q.stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.toUpperCase().startsWith("HKEY_CURRENT_USER\\") && l.includes(id)) : [];
+  return { link: join(base, "Links", "deskhand.exe"), pkgDirs, arpKeys };
+}
+
+const portableLeft = (l) => existsSync(l.link) || l.pkgDirs.length > 0 || l.arpKeys.length > 0;
+
+function stepWingetInstall(ctx) {
+  const lines = [];
+  if (!has("winget")) return { status: "missing", lines: ["`winget` is not on PATH"] };
+  let art;
+  try { art = realArtifact(ctx.checksums, new RegExp(`^deskhand-${ctx.version.replace(/\./g, "\\.")}-windows-x86_64(-unsigned)?\\.zip$`)); } catch (e) { return { status: "fail", lines: [e.message] }; }
+  lines.push(`local build: ${art.file} (matches its .sha256)`);
+  const out = join(ctx.work, "winget-install-out");
+  const g = generate(out, ctx.checksums, "winget");
+  if (!g.ok) return { status: "fail", lines: [...lines, "the generator failed:", g.log] };
+  const dir = wingetDir(out, ctx.version);
+  const instFile = join(dir, `${DEFAULT_WINGET_ID}.installer.yaml`);
+  const port = 47000 + (process.pid % 1000);
+  const base = `http://127.0.0.1:${port}`;
+  let instText;
+  try { instText = localizeInstaller(readFileSync(instFile, "utf8"), ctx.version, base); } catch (e) { return { status: "fail", lines: [...lines, e.message] }; }
+  writeFileSync(instFile, instText);
+  lines.push(`manifest generated from the build's .sha256; InstallerUrl points at ${base} (this script serves the build folder there)`);
+
+  const id = DEFAULT_WINGET_ID;
+  const before = portableLayout(id);
+  if (portableLeft(before)) {
+    const found = [...(existsSync(before.link) ? [before.link] : []), ...before.pkgDirs, ...before.arpKeys];
+    return { status: "fail", lines: [...lines, `a portable ${id} is already installed here (${found.join(", ")}): not touching it`] };
+  }
+  const server = spawn(process.execPath, ["-e", SERVE, ctx.checksums, String(port)], { stdio: "ignore" });
+  const wasEnabled = wingetSetting("LocalManifestFiles") === true;
+  let status = "pass";
+  const flags = ["--accept-source-agreements", "--disable-interactivity"];
+  // GitHub reads a workflow command only at the start of a line, so warnings go straight to stdout as well.
+  const warn = (msg) => { console.log(`::warning title=winget-install::${msg}`); lines.push(`WARNING: ${msg}`); };
+  const step = (args, show = 0) => {
+    const r = run("winget", args, { timeout: 900_000 });
+    lines.push(`$ winget ${args.join(" ")}  ->  exit ${r.status}${r.status > 0x7fffffff ? ` (0x${r.status.toString(16)})` : ""}`);
+    if (show) lines.push(tail(`${r.stdout}${r.stderr}`.split(/\r?\n/).filter((l) => !/^\s*[-\\|/]?\s*$/.test(l)).join("\n"), show));
+    return r;
+  };
+  // Removes the package: through winget first (by the manifest it came from, then by name), and only if winget
+  // finds nothing, by hand from the portable layout above. Returns how it was removed, or null if something stayed.
+  const removeInstalled = (why) => {
+    if (!portableLeft(portableLayout(id))) return "nothing to remove";
+    for (const args of [["uninstall", "--manifest", dir, ...flags], ["uninstall", "--name", "deskhand", "--exact", ...flags], ["uninstall", "deskhand", ...flags]]) {
+      const r = step(args, 4);
+      if (r.status === 0 && !portableLeft(portableLayout(id))) return `winget ${args.slice(0, 3).join(" ")}`;
+    }
+    const l = portableLayout(id);
+    warn(`winget could not uninstall the package it installed from a local manifest (${why}); removing it BY HAND from the portable layout`);
+    if (existsSync(l.link)) rmSync(l.link, { force: true });
+    for (const d of l.pkgDirs) rmSync(d, { recursive: true, force: true });
+    for (const k of l.arpKeys) run("reg", ["delete", k, "/f"]);
+    lines.push(`removed by hand: ${[l.link, ...l.pkgDirs, ...l.arpKeys].join(", ")}`);
+    return portableLeft(portableLayout(id)) ? null : "by hand (NOT through winget)";
+  };
+  try {
+    let up = false;
+    for (let i = 0; i < 40 && !up; i++) {
+      const probe = run(process.execPath, ["-e", `fetch(${JSON.stringify(`${base}/${art.name}`)},{method:"HEAD"}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))`], { timeout: 10_000 });
+      up = probe.status === 0;
+      if (!up) sleepMs(250);
+    }
+    if (!up) return { status: "fail", lines: [...lines, `the local file server on ${base} never answered`] };
+    if (!wasEnabled) {
+      const en = step(["settings", "--enable", "LocalManifestFiles"]);
+      if (en.status !== 0) return { status: "fail", lines: [...lines, "enabling LocalManifestFiles failed (it needs administrator rights):", tail(`${en.stdout}${en.stderr}`)] };
+    }
+    const inst = step(["install", "--manifest", dir, "--accept-package-agreements", ...flags], 8);
+    if (inst.status !== 0) return { status: "fail", lines };
+    const after = portableLayout(id);
+    lines.push(`installed as: alias ${after.link} (${existsSync(after.link) ? "present" : "MISSING"}); files ${after.pkgDirs.join(", ") || "MISSING"}; uninstall entry ${after.arpKeys.join(", ") || "none found"}`);
+    if (!existsSync(after.link)) status = "fail";
+    const rl = run(after.link, ["recipe", "list"]);
+    const rlOk = rl.status === 0 && rl.stdout.includes("calculator-compute");
+    lines.push(`$ ${after.link} recipe list  ->  exit ${rl.status}${rlOk ? ", lists calculator-compute" : ""}`);
+    if (!rlOk) { status = "fail"; lines.push(tail(`${rl.stdout}${rl.stderr}${rl.error ? rl.error.message : ""}`)); }
+
+    // How winget lists it: the unfiltered list (deskhand's lines only), then by name. A package installed from a local
+    // manifest has no source to correlate with, so `--id <PackageIdentifier>` does not find it (exit 0x8a150014 on CI).
+    const all = run("winget", ["list", ...flags], { timeout: 300_000 });
+    lines.push(`$ winget list  ->  exit ${all.status}; deskhand's lines:`, ...`${all.stdout}`.split(/\r?\n/).filter((l) => /deskhand/i.test(l)).map((l) => `    ${l.trim()}`));
+    const byName = step(["list", "--name", "deskhand", ...flags], 4);
+    if (byName.status !== 0) warn(`winget list --name deskhand did not find the package it installed (exit ${byName.status})`);
+
+    const how = removeInstalled("after the install check");
+    lines.push(`${how ? "ok  " : "FAIL"} uninstalled: ${how ?? "something was left behind"}`);
+    if (!how) status = "fail";
+
+    // Mutation check: the same manifest with a wrong InstallerSha256 must be refused for the hash, judged by winget's
+    // own result code or message, on a machine where nothing is installed.
+    writeFileSync(instFile, instText.replace(/InstallerSha256: [0-9A-Fa-f]{64}/, `InstallerSha256: ${WRONG_SHA.toUpperCase()}`));
+    const bad = step(["install", "--manifest", dir, "--accept-package-agreements", ...flags], 3);
+    const refused = isHashRefusal(bad.status, `${bad.stdout}${bad.stderr}`);
+    const leftover = portableLeft(portableLayout(id));
+    lines.push(`mutation check, wrong InstallerSha256  ->  ${refused ? "refused for the hash" : "NOT refused for the hash: FAIL"}${leftover ? "; but something got installed: FAIL" : ""}`);
+    if (!refused || leftover) status = "fail";
+  } finally {
+    const how = removeInstalled("cleanup");
+    if (how && how !== "nothing to remove") lines.push(`cleanup: removed ${how}`);
+    if (!wasEnabled) run("winget", ["settings", "--disable", "LocalManifestFiles"]);
+    server.kill();
+    lines.push(`stopped the file server${wasEnabled ? "" : "; LocalManifestFiles disabled again"}`);
+  }
+  return { status, lines };
+}
+
+const RUNNERS = { gen: stepGen, schema: stepSchema, npm: stepNpm, brew: stepBrew, winget: stepWinget, "brew-install": stepBrewInstall, "winget-install": stepWingetInstall };
 
 function usage() {
-  console.error("usage: node scripts/validate-packages.mjs [--only gen,schema,npm,brew,winget | --all] [--checksums DIR] [--keep DIR] [--skip-missing] [--online]");
+  console.error("usage: node scripts/validate-packages.mjs [--only gen,schema,npm,brew,winget,brew-install,winget-install | --all] [--checksums DIR] [--keep DIR] [--skip-missing] [--online]");
   return 2;
 }
 
@@ -341,7 +614,7 @@ export function main(argv) {
     else if (a === "--online") o.online = true;
     else return usage();
   }
-  if (o.steps.some((s) => !STEPS.includes(s))) return usage();
+  if (o.steps.some((s) => !STEPS.includes(s) && !INSTALL_STEPS.includes(s))) return usage();
   const version = cargoVersion();
   if (!version) { console.error("cannot read the version from crates/cli/Cargo.toml"); return 1; }
 
@@ -354,7 +627,7 @@ export function main(argv) {
   console.log(`validate-packages: version ${version}, checksums ${ctx.checksums}, work folder ${work}`);
   let failed = 0;
   const summary = [];
-  for (const step of STEPS.filter((s) => o.steps.includes(s))) {
+  for (const step of [...STEPS, ...INSTALL_STEPS].filter((s) => o.steps.includes(s))) {
     console.log(`\n== ${step}`);
     let r;
     try { r = RUNNERS[step](ctx); } catch (e) { r = { status: "fail", lines: [`threw: ${e.stack ?? e}`] }; }

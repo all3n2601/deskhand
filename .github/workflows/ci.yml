@@ -655,6 +655,93 @@ jobs:
       - name: Generate, check against the pinned schemas, winget validate
         run: node scripts/validate-packages.mjs --only gen,schema,winget
 
+  # Install from the generated packages, not just validate them (R8.2; docs/packaging-validation.md). A real build is
+  # packed by the release scripts exactly as a release packs it (unsigned), the formula or manifest is generated from
+  # its .sha256 with --allow-unsigned, and only the download URL is pointed at the local build (file:// for Homebrew,
+  # a file server on 127.0.0.1 for winget). Then the package manager installs it, the installed `deskhand` runs, it is
+  # uninstalled, and a copy with a wrong hash must be refused. Nothing is published or pushed; no secret.
+  package-brew-install:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      # this runner's architecture only (DESKHAND_UNIVERSAL=0): the formula's on_arm leg is the one installed
+      - name: Build and pack the macOS zip like a release (unsigned)
+        env:
+          DESKHAND_UNIVERSAL: "0"
+        run: scripts/release-macos.sh build && scripts/release-macos.sh package
+      - run: brew --version
+      - name: brew install, brew test, run, brew uninstall; a wrong sha256 must be refused
+        run: node scripts/validate-packages.mjs --only brew-install --checksums dist
+
+  # The Windows zip as a release makes it: built on Windows, packed on Linux by the same script (it needs zip and file).
+  package-winget-build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: scripts/release-unsigned.sh windows build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-unsigned-windows-x86_64
+          path: dist/stage
+          if-no-files-found: error
+          retention-days: 1
+
+  package-winget-zip:
+    needs: package-winget-build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ci-unsigned-windows-x86_64
+          path: dist/stage
+      - run: scripts/release-unsigned.sh windows package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-deskhand-windows-unsigned
+          path: |
+            dist/deskhand-*-windows-*.zip
+            dist/deskhand-*-windows-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  package-winget-install:
+    needs: package-winget-zip
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ci-deskhand-windows-unsigned
+          path: dist
+      - name: Tool versions
+        shell: pwsh
+        run: |
+          ruby --version
+          winget --version
+      - name: winget install --manifest, run, winget uninstall; a wrong InstallerSha256 must be refused
+        run: node scripts/validate-packages.mjs --only winget-install --checksums dist
+
   # The MCP registry entry (R8.3; docs/packaging-validation.md): npm/server.json checked with the official registry's
   # own validation code, built from a pinned commit of modelcontextprotocol/registry, plus the registry's anonymous
   # publish-time lookups (npm metadata, the OCI image's labels on ghcr.io). Nothing is sent to the registry, nothing is

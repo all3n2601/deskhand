@@ -13,7 +13,9 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { validate } from "../lib/json-schema.mjs";
 import { rubyAvailable } from "../gen-package-manifests.mjs";
-import { pinnedSchemaProblems, wingetSchemaProblems, wingetDir, expectedPackFiles, FIXTURE_CHECKSUMS, SCHEMA_DIR } from "../validate-packages.mjs";
+import { pinnedSchemaProblems, wingetSchemaProblems, wingetDir, expectedPackFiles, FIXTURE_CHECKSUMS, SCHEMA_DIR, localizeFormula, localizeInstaller, realArtifact, isHashRefusal, WINGET_HASH_MISMATCH, WINGET_NO_PACKAGE_FOUND } from "../validate-packages.mjs";
+import { createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -152,4 +154,75 @@ test("a checksum folder the generator refuses makes gen fail (exit 1), not pass"
     assert.equal(r.status, 1, r.stdout);
     assert.match(r.stdout, /\[FAIL\] gen/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- the install steps' helpers (the steps themselves install packages and run only in CI: package-brew-install,
+// package-winget-install) ----
+const genOnly = (only) => {
+  const out = tmp();
+  const r = spawnSync(process.execPath, [join(root, "scripts/gen-package-manifests.mjs"), "--checksums", FIXTURE_CHECKSUMS, "--out", out, "--allow-unsigned", "--only", only], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return out;
+};
+
+test("localizeFormula points every release URL at the local folder and changes nothing else", () => {
+  const out = genOnly("brew");
+  try {
+    const text = readFileSync(join(out, "Formula/deskhand.rb"), "utf8");
+    const local = localizeFormula(text, "0.0.1", "/tmp/build dir");
+    assert.doesNotMatch(local, /https:\/\/github\.com\/[^"]*releases\/download/);
+    const urls = [...local.matchAll(/^\s+url "([^"]+)"$/gm)].map((m) => m[1]);
+    assert.ok(urls.length >= 2);
+    for (const u of urls) assert.ok(u.startsWith(pathToFileURL("/tmp/build dir").href + "/deskhand-0.0.1-"), u);
+    const strip = (t) => t.replace(/^\s+url "[^"]+"$/gm, "");
+    assert.equal(strip(local), strip(text));
+    assert.throws(() => localizeFormula(text, "9.9.9", "/tmp"), /no release URL/);
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test("localizeInstaller points the one InstallerUrl at the local server and changes nothing else", () => {
+  const out = genOnly("winget");
+  try {
+    const f = join(wingetDir(out, "0.0.1"), "all3n2601.deskhand.installer.yaml");
+    const text = readFileSync(f, "utf8");
+    const local = localizeInstaller(text, "0.0.1", "http://127.0.0.1:47123");
+    assert.match(local, /InstallerUrl: http:\/\/127\.0\.0\.1:47123\/deskhand-0\.0\.1-windows-x86_64-unsigned\.zip$/m);
+    assert.equal(local.replace(/InstallerUrl: .*/, ""), text.replace(/InstallerUrl: .*/, ""));
+    assert.throws(() => localizeInstaller(text, "9.9.9", "http://127.0.0.1:1"), /found 0/);
+  } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test("realArtifact needs the file beside a .sha256 that matches it", () => {
+  const dir = tmp();
+  try {
+    const re = /^deskhand-0\.0\.1-macos(-unsigned)?\.zip$/;
+    assert.throws(() => realArtifact(dir, re), /found 0/);
+    writeFileSync(join(dir, "deskhand-0.0.1-macos-unsigned.zip"), "zip bytes");
+    assert.throws(() => realArtifact(dir, re), /no .*\.sha256/);
+    const hex = createHash("sha256").update("zip bytes").digest("hex");
+    writeFileSync(join(dir, "deskhand-0.0.1-macos-unsigned.zip.sha256"), `${"0".repeat(64)}  deskhand-0.0.1-macos-unsigned.zip\n`);
+    assert.throws(() => realArtifact(dir, re), /the file is/);
+    writeFileSync(join(dir, "deskhand-0.0.1-macos-unsigned.zip.sha256"), `${hex}  deskhand-0.0.1-macos-unsigned.zip\n`);
+    assert.equal(realArtifact(dir, re).name, "deskhand-0.0.1-macos-unsigned.zip");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the install steps run only when named (a missing tool is a loud SKIP) and --all leaves them out", () => {
+  const env = { PATH: dirname(process.execPath) };
+  for (const step of ["brew-install", "winget-install"]) {
+    const r = cli(["--only", step, "--skip-missing"], env);
+    assert.equal(r.status, 0, r.stdout); // the tool is missing: a loud SKIP
+    assert.match(r.stdout, new RegExp(`\\[SKIP\\] ${step}`));
+  }
+  const all = cli(["--all", "--skip-missing"], env);
+  assert.doesNotMatch(all.stdout, /== (brew|winget)-install/);
+});
+
+test("the winget hash refusal is judged by winget's own code or message, nothing else", () => {
+  assert.equal(WINGET_HASH_MISMATCH, 2316632081); // the exit code CI saw with "Installer hash does not match"
+  assert.equal(isHashRefusal(WINGET_HASH_MISMATCH, ""), true);
+  assert.equal(isHashRefusal(1, "Installer hash does not match; this cannot be overridden when running as admin"), true);
+  assert.equal(isHashRefusal(0, "Installer hash does not match"), false);
+  assert.equal(isHashRefusal(WINGET_NO_PACKAGE_FOUND, "No installed package found matching input criteria."), false);
+  assert.equal(isHashRefusal(1, "Download failed"), false);
 });
