@@ -6,6 +6,8 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+- **The MCP registry entry is checked with the registry's own validators, and an entry the registry would refuse is fixed** (R8.3). `scripts/validate-mcp-registry.mjs` builds `packaging/mcp-registry/validate.go` inside a pinned checkout of `modelcontextprotocol/registry` (v1.8.42) and runs its submission, write-preflight and package checks on `npm/server.json`, with the anonymous publish-time lookups under `--online` and five broken copies that must be refused under `--mutations`; CI job `mcp-registry`. It found that the OCI package's `registryBaseUrl` makes the registry refuse the entry (removed), and that the npm name `deskhand` is published by another maintainer, so the npm package's ownership check cannot pass until the owner picks a name they control (not changed here). Nothing published, nothing sent to the registry.
+
 ### After the seventh re-score (#191)
 - **Real toolkits: GTK 4.18, Qt 6.8 and real applications in CI; a GTK 4.18 password leak closed** (R2.10). The `linux-atspi-toolkits` job also runs the GTK4 and Qt 6 fixtures in a Debian trixie container (`ci/linux/trixie-toolkits.sh`) and reads three real applications under Xvfb (`ci/linux/real_apps_check.py`: GNOME Calculator, a GTK3 file chooser, the GTK3 widget factory), cached read equal to uncached on each. GTK 4.18 hands over a hidden `Gtk.Entry`'s secret as plain `text`: the Linux model now withholds the value of, and refuses writes to, a text field whose label names a secret (`deskhand_core::name_looks_secret`, the browser form reader's words). Qt 5.15 still never registers (trixie too). CI only, never a person's desktop.
 
