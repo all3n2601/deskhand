@@ -140,7 +140,7 @@ pub use window::{apply as apply_window, check as check_window, close_risk, failu
 // ---- end wave3/windows ----
 pub use views::{Base, TreeRead, TreeReadWire, KEPT_VIEWS};
 pub use settle::{Recv, SettleConfig, SettleEnd, SettleReport, Settler, DEFAULT_CAP_MS, DEFAULT_QUIET_MS, EVENT_BUFFER, MAX_QUIET_MS};
-pub use tree::{child_id, long_role, short_role, Bounds, Fmt, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
+pub use tree::{child_id, long_role, name_looks_secret, short_role, Bounds, Fmt, one_line, parse_path, quote, quote_title, shown, snippet, token, Node, INTERACTIVE_ROLES, MAX_TITLE_CHARS};
 // ---- taint guard and shadow policy (wave 2) ----
 pub use fake_desktop::{CallHook, FakeDesktop, LiveCaps, SharedDesktop};
 pub use shadow::{ShadowConfig, ShadowHit, ShadowReport, RULES as SHADOW_RULES};
