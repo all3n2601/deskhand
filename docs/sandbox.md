@@ -15,7 +15,7 @@ What is in the image (`docker/Dockerfile`):
 | deskhand | the `deskhand` binary built from the same checkout, with `Cargo.lock` as reviewed |
 | User | `agent` (uid 10001), no login shell, never root |
 
-The base images are pinned by digest. The `docker-sandbox` job prints its size on every run (the size `docker image inspect` reports, and the size of `docker save`, the image's uncompressed layers). **Nothing is published:** no job in this repository pushes it to a registry, so you build it yourself.
+The base images are pinned by digest. The `docker-sandbox` job prints its size on every run (the size `docker image inspect` reports, and the size of `docker save`, the image's uncompressed layers). **Nothing is published yet:** the release workflow can push it, but only for a pushed `v*` tag with a repository variable the owner has not set (see the end of this page), so today you build it yourself.
 
 ## Build
 
@@ -81,7 +81,11 @@ docker rm -f box
 docker run -it --rm $RUN_FLAGS deskhand-sandbox bash
 ```
 
-Run `deskhand-sandbox smoke` as the command to run the self-test (below).
+Run `deskhand-sandbox smoke` as the command to run the self-test (below), and `config` to check your settings: it prints the screen, the policy, the start scripts and the apps it would wait for, and starts nothing (no display, no app, no deskhand), exiting non-zero with the name of a setting that is not valid:
+
+```sh
+docker run --rm -e DESKHAND_SANDBOX_ALLOW=deskhand-fixture,myapp deskhand-sandbox config
+```
 
 ## The default policy
 
@@ -101,9 +105,35 @@ docker run -i --rm $RUN_FLAGS -e DESKHAND_SANDBOX_ALLOW=deskhand-fixture,myapp d
 | --- | --- | --- |
 | `DESKHAND_SANDBOX_ALLOW` | `deskhand-fixture` | the `--allow` list |
 | `DESKHAND_SANDBOX_FIXTURE` | `1` | `0` does not start the fixture app |
-| `DESKHAND_SANDBOX_SCREEN` | `1280x800x24` | the virtual screen, `WxHxDepth` |
+| `DESKHAND_SANDBOX_SCREEN` | `1280x800x24` | the virtual screen, `WxHxDepth` (width and height of 3 to 5 digits, depth 8, 16, 24 or 32) |
+| `DESKHAND_SANDBOX_WAIT` | (none) | apps, by the names `deskhand doctor` lists, to wait for (up to 40 s each) before deskhand starts |
+| `DESKHAND_SANDBOX_START_DIR` | `/etc/deskhand-sandbox/start.d` | where the start scripts are (below); changed only by the entrypoint's own test |
 
-Starting your own app is yours to do (a `FROM deskhand-sandbox` image with the app installed and your own entrypoint that starts it after `deskhand-sandbox`'s desktop is up, or `docker exec -d`). That path is **not tested here**: only the fixture app is.
+Every setting is checked before anything starts: a screen that is not `WxHxDepth`, a fixture switch other than `0` or `1`, an empty entry or a control character in a list, or a start folder that is a file stops the container with the setting's name (`docker/test/entrypoint_test.sh` checks each, without Docker).
+
+### Your own app
+
+An image `FROM deskhand-sandbox` installs the app and puts a script that starts it in `/etc/deskhand-sandbox/start.d/`. Once the desktop is up, and before deskhand starts, the entrypoint starts every executable regular file there in the background, in name order (its output goes to the container's stderr, its stdin is `/dev/null`); a file there that is not executable, or a folder, is named on stderr and skipped. Name the app in `DESKHAND_SANDBOX_ALLOW` (or the agent cannot use it) and in `DESKHAND_SANDBOX_WAIT` (so the agent's first read finds it):
+
+```dockerfile
+FROM deskhand-sandbox
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends myapp && rm -rf /var/lib/apt/lists/*
+USER agent
+COPY --chmod=0755 start-myapp.sh /etc/deskhand-sandbox/start.d/50-myapp
+```
+
+```sh
+#!/bin/sh
+# start-myapp.sh: started by the sandbox's entrypoint once the desktop is up
+exec myapp
+```
+
+```sh
+docker run -i --rm $RUN_FLAGS -e DESKHAND_SANDBOX_ALLOW=deskhand-fixture,myapp -e DESKHAND_SANDBOX_WAIT=myapp my-sandbox
+```
+
+The folder is root's in the image, so the agent cannot add a script to it at run time (and with `--read-only` nothing can). The app must publish AT-SPI for deskhand to read it (see the limits below). `docker/test/own-app` is this, as a test: a GTK3 window started from `start.d`, which the `docker-sandbox` job builds on top of the image it just built and smoke-tests with `DESKHAND_SMOKE_OWN_APP` (below). Only that GTK3 window has run this way; no packaged app has been installed and tried.
 
 ## The smoke test
 
@@ -124,7 +154,20 @@ Then `docker/mcp_smoke.py` speaks MCP to `deskhand mcp --socket` (the path a cli
 | `press_key` | `activate_app` and `perform focus` on the Name field (which holds `Ada`), then `End`, `BackSpace` and `z`: `read_tree` reads `Adz` back. The keys go to the container's own Xvfb, through XTEST |
 | a second toolkit | the GTK4 fixture is listed, its window is read and pictured. **Known gap:** Debian bookworm's GTK 4.8 publishes only the window over AT-SPI in the box (no children, even in a full read; seen in the `docker-sandbox` job), so its Save button, list and dialog are printed as `info` lines, not checked. The GTK 4.14 of the `linux-atspi-toolkits` job (Ubuntu) publishes the whole fixture. A newer GTK4 in the image (a later Debian base) should close this |
 
-With `DESKHAND_SMOKE_HARDENED=1` it also checks that the container is not root, that its root is mounted read-only and that no network interface but loopback is up. It prints `ALL SANDBOX CHECKS PASSED` and exits 0, or names what failed. The `docker-sandbox` job in `.github/workflows/ci.yml` builds the image and runs exactly this, with these flags. In `smoke` mode, and only there, three extra test windows are allowed: `smoke-risky` (so the risky gate can be seen), `smoke-ocr` and `deskhand-fixture-gtk4`.
+With `DESKHAND_SMOKE_HARDENED=1` it also checks that the container runs the way the flags above say:
+
+| Check | Read from |
+| --- | --- |
+| not root | `id -u` |
+| the root file system is read-only, `/tmp` is not executable | `/proc/mounts` |
+| no network interface up but loopback, and no route | `/sys/class/net`, `/proc/net/route` |
+| no capabilities (effective, permitted) and none that can be gained (bounding set) | `CapEff`, `CapPrm`, `CapBnd` in `/proc/self/status` |
+| no new privileges | `NoNewPrivs: 1` in `/proc/self/status` |
+| nothing listens on TCP (Xvfb has `-nolisten tcp`) | `/proc/net/tcp`, `/proc/net/tcp6` |
+| the daemon's socket is `0600`, its folder `0700`, the audit log `0600` | `stat` |
+| a process and a memory limit are set | `pids.max`, `memory.max` in `/sys/fs/cgroup` (cgroup v2); where the container cannot read them it says so and does not check |
+
+With `DESKHAND_SMOKE_OWN_APP=<name>` it also checks an app a derived image started from `start.d`: listed, and read through the daemon with its button. It prints `ALL SANDBOX CHECKS PASSED` and exits 0, or names what failed. The `docker-sandbox` job in `.github/workflows/ci.yml` first checks the scripts without Docker (shellcheck, the entrypoint's settings through `config`), then builds the image and runs exactly this, with these flags, then again in the `docker/test/own-app` image. In `smoke` mode, and only there, three extra test windows are allowed: `smoke-risky` (so the risky gate can be seen), `smoke-ocr` and `deskhand-fixture-gtk4`.
 
 ## What this does and does not give you
 
@@ -159,4 +202,4 @@ Whether a person's own Windows machine needs this at all is the owner's call: th
 
 ## What was run
 
-The image was built and smoke-tested on Docker Desktop (arm64 Linux VM), with the flags above, and the MCP stdio mode and the daemon mode with `docker exec` were driven by hand. CI runs the build and the smoke test on `ubuntu-latest` (amd64) on every pull request. The screenshot, OCR, key and GTK4 checks were added later and have run only in that CI job (amd64), not on arm64 and not by hand. See the pull requests that added and extended this page for anything that was not run.
+The image was built and smoke-tested on Docker Desktop (arm64 Linux VM), with the flags above, and the MCP stdio mode and the daemon mode with `docker exec` were driven by hand. CI runs the build and the smoke test on `ubuntu-latest` (amd64) on every pull request. The screenshot, OCR, key and GTK4 checks were added later and have run only in that CI job (amd64), not on arm64 and not by hand. So have the `start.d` hook, the `config` mode and the hardening checks of `/proc/self/status`, TCP listeners, modes and cgroup limits (the entrypoint's settings also ran through `docker/test/entrypoint_test.sh` on macOS, which needs no Docker). See the pull requests that added and extended this page for anything that was not run.

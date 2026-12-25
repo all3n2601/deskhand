@@ -168,6 +168,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      # Before the slow build: the scripts the image runs, checked without Docker (shellcheck, the MCP smoke test parses,
+      # and the entrypoint's settings through its `config` mode, docker/test/entrypoint_test.sh).
+      - name: Check the sandbox scripts
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck; }
+          shellcheck --version | sed -n 2p
+          shellcheck -S warning docker/entrypoint.sh docker/smoke.sh docker/test/entrypoint_test.sh docker/test/own-app/50-own-app
+          python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' docker/mcp_smoke.py
+          bash docker/test/entrypoint_test.sh
       - name: Build the image
         run: docker build -f docker/Dockerfile -t deskhand-sandbox:ci .
       - name: Image size
@@ -182,6 +191,17 @@ jobs:
             --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 2g \
             -e DESKHAND_SMOKE_HARDENED=1 \
             deskhand-sandbox:ci smoke
+      # An app of your own, the way docs/sandbox.md says to add one: an image FROM this one with a script in
+      # /etc/deskhand-sandbox/start.d (docker/test/own-app), allowed and waited for by name, then the same smoke test.
+      - name: Your own app through start.d
+        run: |
+          docker build --build-arg BASE=deskhand-sandbox:ci -t deskhand-sandbox-own:ci docker/test/own-app
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --memory 2g \
+            -e DESKHAND_SMOKE_HARDENED=1 \
+            -e DESKHAND_SANDBOX_ALLOW=deskhand-fixture,smoke-own-app -e DESKHAND_SANDBOX_WAIT=smoke-own-app \
+            -e DESKHAND_SMOKE_OWN_APP=smoke-own-app \
+            deskhand-sandbox-own:ci smoke
 
   # The same checks against more real toolkits (R2.10): GTK3, GTK4, Qt 6 and Electron each show a long list and a
   # table (rows folded off-screen, bounds, clipping to the scroll area), a dialog, a text field and buttons over

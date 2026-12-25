@@ -50,8 +50,11 @@ RUN apt-get update \
 
 # A non-root user with no login shell and no password. The audit directory is a volume so it stays writable
 # when the container runs with a read-only root file system.
+# /etc/deskhand-sandbox/start.d: where an image FROM this one puts the scripts that start its own apps (entrypoint.sh,
+# docs/sandbox.md); root's, so the agent cannot add one at run time.
 RUN useradd --uid 10001 --user-group --no-create-home --home-dir /tmp/home --shell /usr/sbin/nologin agent \
-    && install -d -o agent -g agent -m 0700 /var/lib/deskhand
+    && install -d -o agent -g agent -m 0700 /var/lib/deskhand \
+    && install -d -m 0755 /etc/deskhand-sandbox/start.d
 
 COPY --from=build /out/deskhand /usr/local/bin/deskhand
 # The fixture is the one CI already drives (.github/workflows/ci.yml, job linux-atspi): one copy, not two.
