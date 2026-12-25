@@ -771,15 +771,13 @@ fn is_masked(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| matches!(c, '\u{2022}' | '\u{25cf}' | '\u{2219}' | '\u{00b7}' | '\u{2217}' | '*'))
 }
 
-/// A text field labelled as a password or passcode holds a secret whatever its role and its text say: the rule core's
-/// text view already uses (`hides_value`), applied here to the value itself and to writes. GTK 4.18 (Debian trixie, the
+/// A text field whose label names a secret (a password, passcode, PIN, one-time code: `deskhand_core::name_looks_secret`)
+/// holds one whatever its role and its text say: no value, no writes, no text in its events. GTK 4.18 (Debian trixie, the
 /// `linux-atspi-toolkits` job) gives a `Gtk.Entry` with its visibility off the role `text`, and its `Text` interface returns
 /// the secret itself, not bullets (GTK 4.14 and 4.22 return bullets), so the label is the only sign left. A hidden entry
-/// with another label (a PIN, another language) is not caught by this.
-fn labelled_secret(name: &str) -> bool {
-    let t = name.to_lowercase();
-    t.contains("password") || t.contains("passcode")
-}
+/// with no such label (unlabelled, or in a language the list does not have) is not caught on such a GTK. A field with no
+/// name at all is not treated as secret: that would blank every unlabelled entry of every app.
+fn labelled_secret(name: &str) -> bool { deskhand_core::name_looks_secret(name) }
 
 fn visible(role_name: &str, states: &[u32]) -> bool {
     states.is_empty() || role_name == "application" || has_state(states, STATE_SHOWING)
@@ -2250,16 +2248,18 @@ mod tests {
         };
         let items = vec![
             Item { name: "Login".into(), role: "application".into(), children: vec![1], ..Default::default() },
-            at(item("Win", "frame", &[2, 3, 4]), 0, 0, 300, 200),
+            at(item("Win", "frame", &[2, 3, 4, 5]), 0, 0, 300, 200),
             field("Name", "Ada"),
             field("Password", "hunter2"),
             field("Account passcode", "1234"),
+            field("PIN", "0000"),
         ];
         let p = AtspiPlatform::new(Mock::new(items, vec![0]));
         let t = p.tree("Login").unwrap();
         assert_eq!(t.find("AXTextField", Some("Name")).unwrap().value.as_deref(), Some("Ada"));
         assert_eq!(t.find("AXTextField", Some("Password")).unwrap().value, None, "the secret is not read");
         assert_eq!(t.find("AXTextField", Some("Account passcode")).unwrap().value, None);
+        assert_eq!(t.find("AXTextField", Some("PIN")).unwrap().value, None);
         assert!(!format!("{t:?}").contains("hunter2"));
         let append = |id: &str| p.act("Login", &Action::AppendText(ElementId(id.into()), "x".into()));
         assert_eq!(append("0.1").unwrap_err(), ErrorCode::Unsupported, "no typing into it");
