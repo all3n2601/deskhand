@@ -273,6 +273,7 @@ mod ax {
         fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> bool;
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, val: Ref) -> i32;
+        fn AXUIElementIsAttributeSettable(el: Ref, attr: Ref, settable: *mut u8) -> i32;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
         fn AXUIElementCopyElementAtPosition(app: Ref, x: f32, y: f32, out: *mut Ref) -> i32;
         fn AXObserverCreate(pid: c_int, cb: ObserverCallback, out: *mut Ref) -> i32;
@@ -689,6 +690,16 @@ mod ax {
     }
 
     pub fn run_loop_source(observer: &CFType) -> Ref { unsafe { AXObserverGetRunLoopSource(observer.as_CFTypeRef()) } }
+
+    /// Whether the element says `name` may be written. A write the element does not allow can still answer
+    /// success (a secure field does so for `AXSelectedText`), so this is asked before a write nothing can read back.
+    pub fn settable(el: &CFType, name: &str) -> bool {
+        count_call();
+        let key = CFString::new(name);
+        let mut ok: u8 = 0;
+        // SAFETY: `el` and `key` are live CF objects; the call only writes the Boolean we pass.
+        unsafe { AXUIElementIsAttributeSettable(el.as_CFTypeRef(), key.as_CFTypeRef(), &mut ok) == 0 && ok != 0 }
+    }
 
     pub fn set_string(el: &CFType, name: &str, v: &str) -> bool {
         count_call();
@@ -1272,6 +1283,18 @@ fn one_pid(app: &str, f: Found) -> Option<i32> {
 /// several running instances (then the reason is noted; see `one_pid`). Never the lowest of several apps.
 #[cfg(target_os = "macos")]
 fn pid_of(app: &str) -> Option<i32> { one_pid(app, find_exact(app)) }
+
+/// Whether a window of `app` whose title holds `title_has` is shown on the Space in front: `Some(false)` when the window
+/// server knows the window but it is not on screen (on another Space, minimized or hidden), `None` when no such window is
+/// known (the app does not run, or titles are not readable without Screen Recording). Accessibility lists an app's windows
+/// on the Space in front; behind a full-screen app it lists at most the window the app brought forward last.
+#[cfg(target_os = "macos")]
+pub fn window_on_this_space(app: &str, title_has: &str) -> Option<bool> {
+    let pid = pid_of(app)?;
+    let has = |w: &Win| w.layer == 0 && w.title.contains(title_has);
+    if !cgwin::windows_of_any(pid).iter().any(has) { return None; }
+    Some(cgwin::windows_of(pid).iter().any(has))
+}
 
 /// Every process the policy must think of for `app`: the one it means, or all that it could mean (a name that fits several
 /// instances is judged as the app they all are, not as nothing).
@@ -2523,6 +2546,15 @@ fn type_secret_at_caret(app: &str, secret: &deskhand_core::Secret) -> Result<Out
                     }
                 }
             }
+        }
+    }
+    // An empty secure field takes the secret as its value: it ignores a write of its selected text (above), and keys
+    // posted to an app behind the front one never reach it, so typing would go out and land nowhere. Nothing reads
+    // a secure field back, so the answer says `not read back` (see `deskhand_core::secret_as_value`).
+    if deskhand_core::secret_as_value(&f.role, f.subrole.as_deref(), old.as_deref(), ax::selected_range(&el), ax::settable(&el, "AXValue")) {
+        if let Some(s) = old.as_mut() { deskhand_core::wipe_string(s); }
+        if ax::set_string(&el, "AXValue", text) {
+            return Ok(Outcome::new("not read back", false).with_delivery("ax"));
         }
     }
     if let Some(s) = old.as_mut() { deskhand_core::wipe_string(s); }

@@ -103,6 +103,19 @@ pub fn accepts_secret(role: &str, subrole: Option<&str>) -> bool {
     subrole == Some("AXSecureTextField") || role == "AXSecureTextField"
 }
 
+/// Whether a secret may be written as a secure field's whole value instead of typed at its caret.
+///
+/// macOS: a secure field ignores a write of its selected text, and key events posted to an app that is not in
+/// front do not reach its field (measured on an `NSSecureTextField` in a window behind the front app: the keys
+/// went out, the field stayed empty). Writing the field's value does reach it, without a key. That is the same as
+/// typing at the caret only when the field is empty, which is judged from what can be read: a secure field's
+/// value always reads empty, so the selection decides. The caret must be at the start with nothing selected
+/// (a field with text in it has its caret after that text). A field whose value is not settable, or whose value
+/// or selection cannot be read, is not judged empty and is not written this way.
+pub fn secret_as_value(role: &str, subrole: Option<&str>, value: Option<&str>, selection: Option<(usize, usize)>, settable: bool) -> bool {
+    accepts_secret(role, subrole) && settable && value == Some("") && selection == Some((0, 0))
+}
+
 /// Whether `bound` apps may receive a secret into an app known by `app_names`.
 ///
 /// Exact names only (allowing is strict; only a deny folds). Every name the app goes by is checked, so a
@@ -382,6 +395,32 @@ mod tests {
         let flagged = keychain_argv("-w").unwrap();
         assert_eq!(flagged[4], "-w");
         assert_eq!(flagged.len(), 6);
+    }
+
+    #[test]
+    fn a_secure_field_takes_the_secret_as_its_value_only_when_it_is_empty_with_the_caret_at_its_start() {
+        // (role, subrole, value read, selection, value settable) -> may the secret be written as the field's value
+        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<(usize, usize)>, bool, bool);
+        let cases: &[Case] = &[
+            ("AXTextField", Some("AXSecureTextField"), Some(""), Some((0, 0)), true, true),
+            ("AXSecureTextField", None, Some(""), Some((0, 0)), true, true),
+            // caret after something typed: the field holds text that a write of the value would replace
+            ("AXTextField", Some("AXSecureTextField"), Some(""), Some((3, 0)), true, false),
+            // a selection, even from the start, would be replaced in part only by typing
+            ("AXTextField", Some("AXSecureTextField"), Some(""), Some((0, 2)), true, false),
+            // a value that reads as something (bullets, or a field that shows it): not empty
+            ("AXTextField", Some("AXSecureTextField"), Some("\u{2022}\u{2022}"), Some((0, 0)), true, false),
+            // nothing read, no selection read, or the value not settable: not judged empty, so not written
+            ("AXTextField", Some("AXSecureTextField"), None, Some((0, 0)), true, false),
+            ("AXTextField", Some("AXSecureTextField"), Some(""), None, true, false),
+            ("AXTextField", Some("AXSecureTextField"), Some(""), Some((0, 0)), false, false),
+            // never an ordinary text field: its value is readable
+            ("AXTextField", None, Some(""), Some((0, 0)), true, false),
+            ("AXTextArea", None, Some(""), Some((0, 0)), true, false),
+        ];
+        for (role, sub, value, sel, settable, ok) in cases {
+            assert_eq!(secret_as_value(role, *sub, *value, *sel, *settable), *ok, "{role} {sub:?} {value:?} {sel:?} settable {settable}");
+        }
     }
 
     #[test]

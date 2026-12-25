@@ -132,7 +132,7 @@ pub use refs::{is_ref, RefError, RefTable};
 pub use risky::{risky_at_point, risky_label, risky_node, risky_title, PointRisk, RiskyHit, RiskyMode};
 pub use stop::{StopDetector, BOUNCE as STOP_BOUNCE, MAX_TAP as STOP_MAX_TAP, WINDOW as STOP_WINDOW};
 // ---- r4.5 secrets ----
-pub use secrets::{accepts_secret, binding_allows, check_secrets_file, keychain_argv, valid_secret_name, vault_mode_ok, wipe_string, Secret, Secrets};
+pub use secrets::{accepts_secret, binding_allows, secret_as_value, check_secrets_file, keychain_argv, valid_secret_name, vault_mode_ok, wipe_string, Secret, Secrets};
 // ---- end r4.5 secrets ----
 // ---- wave3/windows ----
 pub use protect::{Protected, ProtectedKind};
