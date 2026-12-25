@@ -1346,6 +1346,15 @@ mod tests {
         assert_eq!(line["method"], "event");
         assert!(line.get("id").is_none(), "notifications carry no id");
         assert_eq!(line["params"]["event"]["value"], "hi");
+        assert!(line["params"]["event"].get("secure").is_none(), "an ordinary field says nothing about secure: {line}");
+        // R7.9: the backend's word that an element is a password field crosses the socket, so `deskhand record --daemon`
+        // leaves it out as it does in process
+        bus.emit(Event::new("TextEdit", EventKind::ValueChanged).with_id("0.2").with_role("AXTextField").with_title("PIN").with_secure(true));
+        let Some(Item::Event(d)) = c.events.pop(std::time::Duration::from_millis(50)) else { panic!("expected the secure event") };
+        let line: Value = serde_json::from_str(&event_notification(&d)).unwrap();
+        assert_eq!(line["params"]["event"]["secure"], true, "{line}");
+        let back: deskhand_core::Event = serde_json::from_value(line["params"]["event"].clone()).unwrap();
+        assert!(back.secure && back.value.is_none());
 
         let r = call(&mut h, &mut c, &format!(r#"{{"jsonrpc":"2.0","id":2,"method":"unsubscribe","params":{{"subscription":"{sub}"}}}}"#));
         assert!(r["result"].is_object());

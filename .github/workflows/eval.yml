@@ -1,5 +1,6 @@
 name: eval
-# The model eval (docs/eval.md): `deskhand eval --llm` runs a model through the Anthropic Messages API over the fake desktop suite.
+# The model eval (docs/eval.md): `deskhand eval --llm` runs a model through the Anthropic Messages API over the fake desktop suite
+# and the browser tasks (a fake browser behind the real bridge).
 # It costs money, so it runs only when a person dispatches it from the Actions tab: there is no timer and no event trigger, and
 # the real-app suite is never run here, because it drives a real desktop.
 # The key is the repository secret named in the one step that needs it. It goes to api.anthropic.com unless a base URL is given (the
@@ -13,7 +14,7 @@ on:
         default: claude-opus-5-5
         required: true
       tasks:
-        description: Comma-separated task ids, for example notes-append@normal,form-submit@shifted (empty runs all 22)
+        description: Comma-separated task ids, for example notes-append@normal,web-form-fill (empty runs all 22 desktop and 10 browser tasks)
         default: ""
         required: false
       base_url:
@@ -49,7 +50,7 @@ jobs:
           save-if: false
       - name: Build deskhand
         run: cargo build --locked -p deskhand-cli
-      - name: Run the model over the fake desktop suite
+      - name: Run the model over the fake desktop suite and the browser tasks
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           EVAL_MODEL: ${{ inputs.model }}

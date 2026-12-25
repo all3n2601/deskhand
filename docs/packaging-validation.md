@@ -93,6 +93,49 @@ What this means for `npx deskhand mcp` once the package is published is **not te
 see the manual checks in [manual-tests.md](manual-tests.md). A launcher that downloads the binary on its first run
 instead of in `postinstall` would not depend on this; that is a design decision for the owner, not made here.
 
+## The MCP registry entry (R8.3)
+
+`npm/server.json` is checked with the official registry's **own validation code**, not a copy of its schema:
+
+```sh
+node scripts/validate-mcp-registry.mjs                        # schema, semantic rules, write preflight, package field checks
+node scripts/validate-mcp-registry.mjs --online --mutations   # plus the publish-time lookups and five broken copies
+```
+
+The script clones `modelcontextprotocol/registry` at a pinned tag and commit (`REGISTRY_TAG`, `REGISTRY_COMMIT` in the
+script; a moved tag is refused), copies `packaging/mcp-registry/validate.go` into that checkout (Go's `internal`
+packages can only be used from inside their module) and runs, in the order the registry's publish path runs them:
+`validators.ValidateSubmission` with `ValidationAll` (JSON schema, schema version, semantic rules, submission limits;
+what `mcp-publisher validate` asks the live registry to run), `validators.ValidateWriteRequest` with outbound checks
+off (the write-time preflight), and `validators.ValidatePackage` for each package. Without `--online` the package
+check runs with an already-cancelled context: every field rule before the lookup is applied for real and the lookup
+fails at once ("not looked up"). With `--online` it does the registry's anonymous lookups (npm metadata, the OCI
+image's labels on ghcr.io). Nothing is sent to the registry and nothing is published; `mcp-publisher validate` is
+**not** used because it posts the file to the live registry.
+
+A failed lookup is printed as `LOOKUP` with a warning annotation and does not fail the run: an unpublished package
+always fails it. A rule the entry breaks whatever is published fails the run. `--mutations` then requires five broken
+copies (an OCI package with `registryBaseUrl`, an OCI package with `version`, an npm package with another registry's
+base URL, an npm package without a version, a name outside the `namespace/name` form) to be **refused**, so a green run
+means the validator looked. CI runs `--online --mutations` in the `mcp-registry` job.
+
+What it found on its first run (25 Dec 2026, registry v1.8.42):
+
+- **The registry refused the entry.** The OCI package had `registryBaseUrl: "https://ghcr.io"`, which the registry
+  rejects for OCI packages ("use canonical reference in 'identifier' instead"); the published JSON schema allows it,
+  which is why the earlier schema-only check passed. Removed; `npm/test/server-json.test.js` now requires it absent.
+- **The npm name `deskhand` belongs to someone else.** `--online` reports `NPM package 'deskhand' exists, but version
+  '0.0.1' was not found`: the name is published by another maintainer, whose `mcpName` is
+  `io.github.duncanbottrill/deskhand`. The ownership check of `packages[0]` cannot pass until the launcher is
+  published under a name the owner controls (for example a scoped `@all3n2601/deskhand`); that is the owner's choice
+  and is not made here ([releasing.md](releasing.md#npm-launcher-and-mcp-registry-entry-unpublished-scaffolds)).
+- **The OCI lookup** answers "private or requires authentication": ghcr.io answers an image that does not exist that
+  way. Expected until the owner pushes the image and makes it public.
+
+What it does not prove: that the live registry at the time of publishing runs the same code as the pinned commit (bump
+the pin when the registry changes), the GitHub login that proves the `io.github.all3n2601` namespace, and the label
+on an image that nobody has pushed (`npm/test/server-json.test.js` checks the Dockerfile's label text instead).
+
 ## Still needs the owner
 
 A signed release, a real tap, a winget-pkgs pull request and a real install on a clean machine: the list is in

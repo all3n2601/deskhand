@@ -224,15 +224,24 @@ with `read_tree`) or give them to a page. `open_resource`, `file_picker_choose` 
 |---|---|---|
 | The policy file | `--policy-file` | the file |
 | The secrets file | `--secrets-file` | the file (JSON of the secret values `type_secret` types) |
-| The audit log | `--audit`, else the default place | the log, `<log>.<n>` (rotated files, and the names a rotation will use) and `.<log>.lock`, in the log's folder; a hard link to any of them that exists (Unix) |
-| The recording folder | `--record` | the folder and everything under it, by path (a hard link to a recording made outside the folder is not caught, on any platform) |
+| The audit log | `--audit`, else the default place | the log, `<log>.<n>` (rotated files, and the names a rotation will use) and `.<log>.lock`, in the log's folder; a hard link to any of them that exists |
+| The recording folder | `--record` | the folder and everything under it, by path, and a hard link made outside the folder to a file in it (see below) |
 
 A protected path is refused before the platform looks at it (`file_picker_choose` asks the platform whether the file is usable only
 after), so a protected file that does not exist yet (a rotation or a recording to come) gets the same answer as one that does: the
 refusal says nothing about which of them exist. Each path is compared by its real place (links and `..` followed; a file that does not exist yet, by its folder's real place)
-and, on Unix, by device and inode, so another spelling, a symbolic link or a hard link reaches the same refusal. Each protected
-path is made real again at every check, so a link retargeted since startup is followed where it points now. **Windows:** there
-is no inode to compare, so a hard link to a protected file is not caught there (another spelling or a symbolic link is).
+and by the file's identity (Unix: device and inode; Windows: the volume serial number and the 128-bit file id that NTFS and ReFS
+give every name of one file, the 64-bit index where a volume has no 128-bit id), so another spelling, a symbolic link or a hard link
+reaches the same refusal on every platform. Each protected path is made real again at every check, so a link retargeted since
+startup is followed where it points now.
+
+**Hard links into the recording folder.** A file outside the folder that has more than one name, on the folder's volume, is looked
+for inside the folder (every file at any depth, symbolic links not followed); if one of its names is there it is refused as a
+recording. An ordinary file (one name) costs one look at itself and is never searched for. The search reads at most 10,000 entries
+of the folder; past that it stops and **refuses** the file (failing closed: a file with several names on that volume is refused
+rather than let through unchecked), so keep `--record` folders pruned. Still not caught, on any platform: a **copy** of a recording
+(a new file, nothing ties it to the folder), and a hard link whose recording has since been deleted from the folder (the file's
+other name is no longer a recording). Windows: a volume that keeps no file ids (FAT32, exFAT) has no hard links either.
 `deskhand audit export --out/--proof` files are not on the list: they are written by a separate `deskhand audit export` run,
 after the daemon started, so the daemon does not know them (`audit export` itself refuses to write over the log). A copy of a
 protected file made by other means (an agent with a shell) is an ordinary file; the limits below apply.

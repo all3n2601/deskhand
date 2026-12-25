@@ -45,7 +45,7 @@ pub enum LeaderboardCmd {
 /// The options of `eval` (model agent, real apps, results files) and `leaderboard` (R7.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EvalOpts {
-    /// `eval --llm`: run the model agent over the fake desktop suite (needs ANTHROPIC_API_KEY).
+    /// `eval --llm`: run the model agent over the fake desktop suite and the browser tasks (needs ANTHROPIC_API_KEY).
     pub llm: bool,
     pub model: Option<String>,
     pub base_url: Option<String>,
@@ -577,13 +577,13 @@ OPTIONS:
                    browser manifest names (`browser install`) and the one next to the daemon may connect; a host installed with
                    `browser install --dir` (which no browser reads) needs this
   --traces <dir>   eval: save every run's trace here
-  --out-dir <dir>  eval: write results.json and results.md (one record per agent: pass rate, steps, tokens, latency per task)
-  --llm            eval: run a model through the Anthropic Messages API over the fake desktop suite. The key is read from the
-                   ANTHROPIC_API_KEY environment variable and nowhere else; it costs money, and nothing runs without it
+  --out-dir <dir>  eval: write results.json and results.md (one record per agent and suite: pass rate, harm, steps, tokens, latency per task)
+  --llm            eval: run a model through the Anthropic Messages API over the fake desktop suite and the browser tasks. The key
+                   is read from the ANTHROPIC_API_KEY environment variable and nowhere else; it costs money, and nothing runs without it
   --model <id>     eval --llm / --real-apps: the model (default claude-opus-5-5)
   --base-url <u>   eval --llm / --real-apps: the API address (default https://api.anthropic.com; https only, or http to this machine)
   --max-turns N    eval --llm / --real-apps: API calls per task (default 25)
-  --tasks a,b      eval --llm / --real-apps: only these task ids
+  --tasks a,b      eval --llm / --real-apps: only these task ids (desktop notes-append@normal, browser web-form-fill)
   --real-apps      eval: the real-app suite (TextEdit, Calculator) through a daemon, with a model. A person runs it on their own
                    machine; it refuses in CI. Only tasks that work in the background run unless --allow-foreground
   --allow-foreground  eval --real-apps: also run the tasks that need the app in front (start the daemon with --foreground ask|allow)

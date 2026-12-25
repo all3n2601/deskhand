@@ -47,13 +47,42 @@ Window ids are positions, so a lease records `(id, title as listed)` and is **re
 
 A person (a connection that never opened a session, exactly as for `resume` and `approvals`) can:
 
-- `lease.list`: who holds what. Also allowed on a session's connection, so an agent can see why it was refused, but a session is shown only the apps it may read (its own policy, the daemon's policy and the `read` capability, as `read_tree` judges them): an app the policy keeps from the agent does not tell it who holds which of its windows. Only a connection that never had a session is the person's and sees every lease (one whose session closed sees none). So the filter protects session-holding clients, which is every MCP bridge; a client that connects to the socket and never opens a session is treated as the person and sees every lease, as with `resume` and `approvals` (anyone who can reach the socket as this user is that user);
+- `lease.list`: who holds what. Also allowed on a session's connection, so an agent can see why it was refused, but a session is shown only the apps it may read (its own policy, the daemon's policy and the `read` capability, as `read_tree` judges them): an app the policy keeps from the agent does not tell it who holds which of its windows. Only a connection that never had a session is the person's and sees every lease (one whose session closed sees none). So the filter protects session-holding clients, which is every MCP bridge; a client that connects to the socket and never opens a session is treated as the person and sees every lease, as with `resume` and `approvals` (anyone who can reach the socket as this user is that user: see [Known limit: who is the person](#known-limit-who-is-the-person));
 - `lease.take_back {app, window?, ttl_ms?}`: drop every lease that covers the app, or the window, and put a **person hold** in its place for `ttl_ms` (default 5 minutes, at most 1 hour). `lease.take_back` waits (at most 3 s, without the hub lock) for any call already in the app under the old lease to return, so nothing decided under it lands after the answer; if the app is hung the lease is taken back when the wait ends and the audit log says so (`lease.take_back.wait`). While the hold stands no session can lease or act there (`locked`, "held by the person"); the previous holder's next action says its lease was taken back. Without the hold an agent would simply lease the window again the next instant;
 - `lease.give_back {app, window?}`: lift the hold early. The hold also lapses on its own.
 
 The CLI is `deskhand leases list | take-back <app> [<window>] [--for <secs>] | give-back <app> [<window>]` (with `--daemon`). Every one of them is an audit line under the session name `person`.
 
 The lease code does not use the user-active detection, and this change does not make it. `user_active` stays where it is: the input layer holds a synthetic key or click back while the person is using the keyboard or mouse, whoever holds the lease. Taking a window back is the deliberate act; "the person started typing" remains the input layer's.
+
+### Known limit: who is the person
+
+"The person" is **a connection that never opened a session**, and nothing more. This is not fixed, and cannot be by the daemon
+alone; what it does and does not let a process do, precisely:
+
+- **Who can be it.** Any process running as the daemon's user can connect to the daemon's socket (Unix: `0600`, in a private
+  `0700` folder; Windows: an ACL naming only that user) and simply not open a session. The daemon cannot tell the person's terminal
+  from an agent's shell on the same account: both are that user's processes on that socket. It knows the peer's process id, but a
+  process tree says nothing about who typed the command, so it is not used to decide.
+- **What it gets.** `lease.list` with every lease of every app: the app, the window id and the window title as listed, the holding
+  session's id and name, the time left, whether a hold is widened; this includes apps the agent's own session policy keeps from it
+  (the per-session filter above does not apply to it). `lease.take_back` of any app or window, which refuses every agent there
+  (`locked` / `no_lease` with the person's do-not-retry hint) until `give_back` or the hold lapses (at most an hour), and
+  `lease.give_back`. Besides `resume` and `approvals.*`, that is all: with no session it cannot act, read a tree or take a lease (`no_session`), and
+  once it opens one it is an agent under that session's policy, and no longer the person, for as long as the connection lasts.
+- **What is written down.** Every `take_back` and `give_back` is an audit line under `person` (in the hash chain); `lease.list` is
+  not audited (it is polled, and changes nothing).
+- **Why it is not worse than what that process already has.** It is the same boundary as `resume` and, with the default
+  `--approver socket`, `approvals.decide`, which lets such a process approve its own agent's held action: a shell on the account is
+  already the person to the daemon. Outside deskhand that shell can read every window title through the operating system's own
+  accessibility API, or stop the daemon and start it with other flags. `--approver prompt` moves approvals off the socket; it does
+  **not** change the leases (the CLI's `deskhand leases` must keep working for the person), so in that mode a bare connection still
+  lists and takes back leases.
+- **What closes it.** Give an agent that must not see other sessions' windows no shell on the account (only the MCP bridge, which
+  always opens a session first and so sees only the apps it may read), or run it in the sandbox image ([sandbox.md](sandbox.md)),
+  where the daemon, its socket and the windows are in the container and nothing there reaches your desktop's leases. Tests that pin
+  the current behaviour: `a_session_lists_only_the_leases_of_apps_it_may_read_and_the_person_sees_them_all` (core) and
+  `lease_list_from_a_session_leaves_out_the_apps_it_may_not_read` (`crates/rpc`).
 
 ## Wire (additive: 0.13.0 to 0.14.0)
 

@@ -3,12 +3,20 @@
 //! folder. Any of them handed to an app is readable back through `read_tree` (a secrets file is JSON of the secret values) or writable
 //! (the policy file is read again while running).
 //!
-//! A path is matched by its real place (links and `..` followed, a missing file by its folder's real place) and, on Unix, by device
-//! and inode, so a hard link or another spelling is the same file. Each protected path is made real twice: once when it is added, and
+//! A path is matched by its real place (links and `..` followed, a missing file by its folder's real place) and by the file's identity
+//! (Unix: device and inode; Windows: the volume serial number and the file id, the same numbers NTFS and ReFS give every name of one
+//! file), so a hard link or another spelling is the same file. Each protected path is made real twice: once when it is added, and
 //! again at every check, so a link that was retargeted since startup (the policy file read through a link that now points elsewhere)
-//! is matched where it points now as well as where it pointed then. Windows: there is no inode to compare, so a hard link to a
-//! protected file is not caught there (another spelling of the path, or a symbolic link, is).
+//! is matched where it points now as well as where it pointed then.
+//!
+//! The recording folder is matched by path, and a file with more than one name on the folder's volume is also looked for inside it
+//! (`linked_into`), so a hard link made outside the folder to a recording is the recording. That search reads at most
+//! `RECORD_SCAN_MAX` entries; a folder larger than that refuses every such file rather than answer without having looked. A copy
+//! (not a link), or a link whose recording has since been deleted from the folder, is an ordinary file: nothing ties it to the folder.
 use std::path::{Path, PathBuf};
+
+/// How many entries of the recording folder (files and folders, at any depth) the hard-link search reads before it stops and refuses.
+pub(crate) const RECORD_SCAN_MAX: usize = 10_000;
 
 /// Why a file is protected, for the refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +82,7 @@ fn matches(kind: ProtectedKind, real: &Path, target: &Path) -> bool {
     if real == target || same_file(real, target) { return true; }
     match kind {
         // component by component: `/a/rec` holds `/a/rec/t.jsonl` and not `/a/record`
-        ProtectedKind::RecordDir => real.starts_with(target),
+        ProtectedKind::RecordDir => real.starts_with(target) || linked_into(real, target, RECORD_SCAN_MAX),
         ProtectedKind::AuditLog => {
             let (Some(dir), Some(log)) = (target.parent(), target.file_name()) else { return false };
             let log = log.to_string_lossy();
@@ -105,17 +113,87 @@ fn real_of(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Two paths to one file (Unix: the same device and inode). Windows: never (no inode to compare; see the module note).
-fn same_file(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-        id(a).is_some_and(|x| id(b) == Some(x))
+/// Whether `real` is another name (a hard link) for a file somewhere under the folder `dir`. Only a regular file with more than one name, on
+/// the folder's volume, is looked for (a hard link cannot leave its volume), so an ordinary file costs one look at itself. The folder
+/// is read without following its symbolic links, at most `max` entries: past that the answer is yes, failing closed (a file with
+/// several names on that volume is refused rather than let through unchecked).
+fn linked_into(real: &Path, dir: &Path, max: usize) -> bool {
+    let Some(me) = file_id(real) else { return false };
+    // a folder's link count is its subfolders (Unix), not other names: folders cannot be hard-linked
+    if !me.file || me.links < 2 { return false; }
+    let Some(folder) = file_id(dir) else { return false }; // no folder (yet): nothing in it to be linked to
+    if folder.volume != me.volume { return false; }
+    let mut todo = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for f in rd.flatten() {
+            seen += 1;
+            if seen > max { return true; }
+            let Ok(t) = f.file_type() else { continue };
+            if t.is_dir() { todo.push(f.path()); }
+            else if t.is_file() && file_id(&f.path()).is_some_and(|x| x.same(&me)) { return true; }
+        }
     }
-    #[cfg(not(unix))]
-    { let _ = (a, b); false }
+    false
 }
+
+/// Two paths to one file: the same identity (see `file_id`).
+fn same_file(a: &Path, b: &Path) -> bool {
+    file_id(a).is_some_and(|x| file_id(b).is_some_and(|y| x.same(&y)))
+}
+
+/// What makes a file itself whatever name it is reached by, and how many names it has. Links are followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    volume: u64,
+    index: u128,
+    links: u64,
+    /// A regular file (not a folder or a device).
+    file: bool,
+}
+
+impl FileId {
+    fn same(&self, o: &FileId) -> bool { self.volume == o.volume && self.index == o.index }
+}
+
+/// Unix: device, inode and link count, from `stat`.
+#[cfg(unix)]
+fn file_id(p: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some(FileId { volume: m.dev(), index: u128::from(m.ino()), links: m.nlink(), file: m.is_file() })
+}
+
+/// Windows: the file is opened for no access at all (only its attributes are read; folders too, with backup semantics, as the
+/// standard library's own `metadata` does), and asked for its 128-bit id (`FileIdInfo`, which ReFS needs: its 64-bit index is not
+/// unique) and its link count. A volume that cannot give the 128-bit id gives the 64-bit index instead; both of one comparison come
+/// from the same volume, so they are the same kind.
+#[cfg(windows)]
+fn file_id(p: &Path) -> Option<FileId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
+    };
+    let f = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).ok()?;
+    let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    // SAFETY: `h` is a handle `f` owns for the whole call; each out-structure is zeroed, of the size passed, and written only by the call.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 { return None; }
+    let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandleEx(h, FileIdInfo, (&mut id as *mut FILE_ID_INFO).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32) } != 0;
+    let links = u64::from(info.nNumberOfLinks);
+    let file = info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE) == 0;
+    Some(if ok {
+        FileId { volume: id.VolumeSerialNumber, index: u128::from_le_bytes(id.FileId.Identifier), links, file }
+    } else {
+        FileId { volume: u64::from(info.dwVolumeSerialNumber), index: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow), links, file }
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id(_: &Path) -> Option<FileId> { None }
 
 #[cfg(test)]
 mod tests {
@@ -159,22 +237,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[cfg(unix)]
+    /// Every platform with hard links, Windows included (#181 left Windows out: `same_file` said no there, so a hard link to the
+    /// secrets file or the audit log passed; mutation check: make the Windows `file_id` answer `None` and this fails on Windows).
+    #[cfg(any(unix, windows))]
     #[test]
-    fn a_hard_link_and_a_symbolic_link_are_the_same_file_and_a_retargeted_link_is_followed_where_it_points_now() {
-        let d = scratch("links");
+    fn a_hard_link_to_a_protected_file_is_the_same_file() {
+        let d = scratch("hard");
         std::fs::write(d.join("vault.json"), "{}").unwrap();
+        std::fs::write(d.join("policy.json"), "{}").unwrap();
         std::fs::write(d.join("audit.jsonl.2"), "x").unwrap();
+        std::fs::write(d.join("other.txt"), "x").unwrap();
         std::fs::create_dir_all(d.join("elsewhere")).unwrap();
         let mut p = Protected::default();
         p.add(ProtectedKind::SecretsFile, &s(&d.join("vault.json")));
+        p.add(ProtectedKind::PolicyFile, &s(&d.join("policy.json")));
         p.add(ProtectedKind::AuditLog, &s(&d.join("audit.jsonl")));
         std::fs::hard_link(d.join("vault.json"), d.join("elsewhere/innocent.txt")).unwrap();
-        std::os::unix::fs::symlink(d.join("vault.json"), d.join("elsewhere/link.txt")).unwrap();
+        std::fs::hard_link(d.join("policy.json"), d.join("elsewhere/rules.txt")).unwrap();
         std::fs::hard_link(d.join("audit.jsonl.2"), d.join("elsewhere/log-copy.txt")).unwrap();
+        std::fs::hard_link(d.join("other.txt"), d.join("elsewhere/other-too.txt")).unwrap();
         assert_eq!(p.hit(&s(&d.join("elsewhere/innocent.txt"))), Some(ProtectedKind::SecretsFile));
-        assert_eq!(p.hit(&s(&d.join("elsewhere/link.txt"))), Some(ProtectedKind::SecretsFile));
+        assert_eq!(p.hit(&s(&d.join("elsewhere/rules.txt"))), Some(ProtectedKind::PolicyFile));
         assert_eq!(p.hit(&s(&d.join("elsewhere/log-copy.txt"))), Some(ProtectedKind::AuditLog), "a hard link to a rotated file");
+        assert_eq!(p.hit(&s(&d.join("elsewhere/other-too.txt"))), None, "a hard link to an ordinary file is ordinary");
+        let a = file_id(&d.join("vault.json")).unwrap();
+        assert_eq!(a.links, 2, "both names are counted");
+        assert!(a.same(&file_id(&d.join("elsewhere/innocent.txt")).unwrap()));
+        assert!(!a.same(&file_id(&d.join("other.txt")).unwrap()), "two files are two");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #181's other limit: the recording folder was matched by path alone, so a hard link made outside the folder to a recording in
+    /// it was an ordinary file to `open_resource`, `file_picker_choose` and `browser_upload_file`. Mutation check: match `RecordDir`
+    /// by `starts_with` alone (the old code) and the first two asserts fail.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_hard_link_made_outside_the_recording_folder_to_a_recording_is_the_recording() {
+        let d = scratch("rec-link");
+        std::fs::create_dir_all(d.join("rec/deep/er")).unwrap();
+        std::fs::create_dir_all(d.join("elsewhere")).unwrap();
+        std::fs::write(d.join("rec/s1.jsonl"), "trace").unwrap();
+        std::fs::write(d.join("rec/deep/er/s2.jsonl"), "trace").unwrap();
+        std::fs::write(d.join("plain.txt"), "x").unwrap();
+        let mut p = Protected::default();
+        p.add(ProtectedKind::RecordDir, &s(&d.join("rec")));
+        std::fs::hard_link(d.join("rec/s1.jsonl"), d.join("elsewhere/notes.txt")).unwrap();
+        std::fs::hard_link(d.join("rec/deep/er/s2.jsonl"), d.join("elsewhere/deep.txt")).unwrap();
+        std::fs::hard_link(d.join("plain.txt"), d.join("elsewhere/plain-too.txt")).unwrap();
+        assert_eq!(p.hit(&s(&d.join("elsewhere/notes.txt"))), Some(ProtectedKind::RecordDir), "a hard link to a recording");
+        assert_eq!(p.hit(&s(&d.join("elsewhere/deep.txt"))), Some(ProtectedKind::RecordDir), "to one in a folder under it");
+        assert_eq!(p.hit(&s(&d.join("elsewhere/plain-too.txt"))), None, "a file with two names, neither in the folder");
+        assert_eq!(p.hit(&s(&d.join("plain.txt"))), None);
+        // a copy is an ordinary file, and so is a second name whose recording is no longer in the folder (documented limit)
+        std::fs::copy(d.join("rec/s1.jsonl"), d.join("elsewhere/copy.txt")).unwrap();
+        assert_eq!(p.hit(&s(&d.join("elsewhere/copy.txt"))), None);
+        std::fs::remove_file(d.join("rec/deep/er/s2.jsonl")).unwrap();
+        assert_eq!(p.hit(&s(&d.join("elsewhere/deep.txt"))), None, "its recording was deleted from the folder");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The search reads at most `max` entries and then refuses (fails closed), and a file with one name is never searched for.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_recording_folder_search_fails_closed_past_its_cap_and_skips_a_file_with_one_name() {
+        let d = scratch("rec-cap");
+        std::fs::create_dir_all(d.join("rec")).unwrap();
+        for i in 0..5 { std::fs::write(d.join(format!("rec/t{i}.jsonl")), "x").unwrap(); }
+        std::fs::write(d.join("two.txt"), "x").unwrap();
+        std::fs::hard_link(d.join("two.txt"), d.join("two-b.txt")).unwrap();
+        std::fs::write(d.join("one.txt"), "x").unwrap();
+        let rec = d.join("rec");
+        assert!(!linked_into(&d.join("two.txt"), &rec, 100), "read the whole folder: not in it");
+        assert!(linked_into(&d.join("two.txt"), &rec, 3), "past the cap: refused (mutation check: answer false past the cap and this fails)");
+        assert!(!linked_into(&d.join("one.txt"), &rec, 0), "one name: not searched, so the cap does not refuse it");
+        assert!(!linked_into(&d.join("two.txt"), &d.join("no-such-folder"), 0), "no folder: nothing in it");
+        // a folder's link count is its subfolders on Unix: never searched for, so a large recording folder does not refuse every folder
+        // (mutation check: drop the `file` test in `linked_into` and this fails on Unix)
+        std::fs::create_dir_all(d.join("a-folder/sub")).unwrap();
+        assert!(!linked_into(&d.join("a-folder"), &rec, 0), "a folder is not a hard link");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_the_same_file_and_a_retargeted_link_is_followed_where_it_points_now() {
+        let d = scratch("links");
+        std::fs::write(d.join("vault.json"), "{}").unwrap();
+        std::fs::create_dir_all(d.join("elsewhere")).unwrap();
+        let mut p = Protected::default();
+        p.add(ProtectedKind::SecretsFile, &s(&d.join("vault.json")));
+        std::os::unix::fs::symlink(d.join("vault.json"), d.join("elsewhere/link.txt")).unwrap();
+        assert_eq!(p.hit(&s(&d.join("elsewhere/link.txt"))), Some(ProtectedKind::SecretsFile));
         // the policy file is given as a link; after startup the link is pointed at another file, which is what a reload now reads
         std::fs::write(d.join("p1.json"), "{}").unwrap();
         std::fs::write(d.join("p2.json"), "{}").unwrap();

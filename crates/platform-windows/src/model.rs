@@ -738,7 +738,9 @@ fn translate<B: Uia>(uia: &B, app: &str, raw: &RawEvent, windows_cache: &mut Win
             e = e.with_value(snippet(&text, 200));
         }
     }
-    Some(e)
+    // a password box is an `AXTextField` here, and often not labelled "password": say so (R7.9)
+    let secure = matches!(role, "AXTextField" | "AXTextArea") && uia.is_password(&raw.source);
+    Some(e.with_secure(secure))
 }
 
 impl<B: Uia + 'static> Platform for UiaPlatform<B> {
@@ -1951,6 +1953,7 @@ mod tests {
         let got = got.lock().unwrap();
         let kinds: Vec<_> = got.iter().map(|e| e.kind).collect();
         assert_eq!(kinds, [EventKind::ValueChanged, EventKind::FocusChanged, EventKind::TitleChanged, EventKind::WindowCreated]);
+        assert!(got.iter().all(|e| !e.secure), "no password field here: {got:?}");
         assert_eq!((got[0].id.as_deref(), got[0].value.as_deref()), (Some("0.2"), Some("héllo")));
         assert_eq!(got[0].role.as_deref(), Some("AXTextArea"));
         assert_eq!(got[1].id.as_deref(), Some("0.0"));
@@ -2019,6 +2022,7 @@ mod tests {
         assert_eq!(got[0].kind, EventKind::ValueChanged);
         assert_eq!(got[0].value, None);
         assert!(!format!("{got:?}").contains("s3cret"));
+        assert!(got[0].secure, "the event says it came from a password field, so a recorder can leave it out (R7.9)");
     }
 
     #[test]

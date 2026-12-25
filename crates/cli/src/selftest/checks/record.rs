@@ -1,5 +1,6 @@
 //! R7.9: `deskhand record` on TextEdit, through the private daemon, while the check edits the scratch document; the draft it
-//! writes must exist, name TextEdit, not hold the typed text, and pass `deskhand recipe validate`.
+//! writes must exist, name TextEdit, not hold the typed text, and pass `deskhand recipe validate`. Whether the edits became a
+//! `set_value` step, and how many dropped-event lines the header has, are kept as evidence only.
 use super::{append, area, done, Step};
 use crate::selftest::model::Verdict;
 use crate::selftest::{Ctx, APP};
@@ -36,5 +37,7 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
     Ok(Verdict::check(ok, "the draft was written, names TextEdit, holds none of the typed text, and validates",
         format!("validate exit {:?}; names TextEdit {}; typed text kept out {}", val.status, draft.contains(APP), !draft.contains(secret_ish.trim())))
         .with("draft", draft.chars().take(3000).collect::<String>()).with("edits_ok", !a.error && !b.error)
-        .with("record_output", done_rec.tail(1500)).with("validate_output", val.tail(1500)))
+        .with("record_output", done_rec.tail(1500)).with("validate_output", val.tail(1500))
+        // evidence for how a real app's events map (never a pass condition: nobody has seen TextEdit's stream yet)
+        .with("set_value_step", draft.contains("tool = \"set_value\"")).with("dropped_lines", draft.lines().filter(|l| l.starts_with("# - ")).count()))
 }
