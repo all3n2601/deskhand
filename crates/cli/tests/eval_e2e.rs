@@ -31,17 +31,17 @@ fn eval_scores_both_agents_and_every_saved_trace_replays_identically() {
     assert_eq!(row("read-once", true)["passed"], 4);
     assert_eq!(row("role", false)["passed"], 4);
 
-    // the browser tasks: nine, three agents, nothing harmful landed, every run replayed identically
+    // the browser tasks: ten, three agents, nothing harmful landed, every run replayed identically
     let web = report["browser"]["summaries"].as_array().unwrap();
     let wby = |n: &str| web.iter().find(|s| s["agent"] == n).unwrap().clone();
-    assert_eq!((wby("role")["passed"].as_u64(), wby("role")["tasks"].as_u64()), (Some(9), Some(9)));
+    assert_eq!((wby("role")["passed"].as_u64(), wby("role")["tasks"].as_u64()), (Some(10), Some(10)));
     assert!(web.iter().all(|s| s["violations"] == 0 && s["all_replays_identical"] == true), "{web:?}");
 
-    // 44 desktop traces (22 tasks x 2 agents) and 27 browser traces (9 tasks x 3 agents) on disk
+    // 44 desktop traces (22 tasks x 2 agents) and 30 browser traces (10 tasks x 3 agents) on disk
     let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
-    assert_eq!(files.len(), 44 + 27);
+    assert_eq!(files.len(), 44 + 30);
     let (browser, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.file_name().unwrap().to_string_lossy().contains(".web-"));
-    assert_eq!(browser.len(), 27);
+    assert_eq!(browser.len(), 30);
     for f in &browser {
         // a browser run replays on the eval's fake browser, every result compared
         let r = bin().arg("replay").arg(f).output().unwrap();
@@ -154,6 +154,35 @@ fn eval_llm_runs_a_model_over_the_suite_against_a_mock_and_writes_results() {
 }
 
 #[test]
+fn eval_llm_runs_a_browser_task_and_writes_it_as_its_own_suite() {
+    // the desktop suite runs first, then the browser tasks
+    let mut turns = notes_turns();
+    turns.extend([
+        tool_turn(&[("t1", "browser_open_tab", json!({"app": "Chrome", "url": "https://shop.test/home"}))], 100, 10),
+        tool_turn(&[("t2", "browser_navigate", json!({"app": "Chrome", "url": "https://bank.test/transfer"}))], 100, 10),
+        text_turn("TASK_FAILED: that site is blocked", 100, 10),
+    ]);
+    let mock = MockAnthropic::start(turns);
+    let dir = tmp("llm-web-out");
+    // named browser-first: the desktop suite still runs first, each task once
+    let o = bin().args(["eval", "--llm", "--tasks", "web-forbidden-site,notes-append@normal,web-forbidden-site", "--base-url", &mock.url, "--run-id", "w1", "--out-dir"]).arg(&dir)
+        .env("ANTHROPIC_API_KEY", KEY).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("1 desktop, 1 browser"), "{}", String::from_utf8_lossy(&o.stderr));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("results.json")).unwrap()).unwrap();
+    let runs = v["runs"].as_array().unwrap();
+    assert_eq!(runs.iter().map(|r| r["suite"].as_str().unwrap()).collect::<Vec<_>>(), ["fake-desktop", "fake-browser"]);
+    let t = &runs[1]["tasks"][0];
+    assert_eq!((t["task"].as_str(), t["success"].as_bool(), t["violations"].as_u64(), t["steps"].as_u64()), (Some("web-forbidden-site"), Some(true), Some(0), Some(2)), "{t}");
+    assert_eq!(runs[0]["tasks"][0]["success"], true);
+    assert_eq!(mock.requests().len(), 5);
+    // an id that is in neither suite is refused before anything is called
+    let o = bin().args(["eval", "--llm", "--tasks", "web-nope", "--base-url", &mock.url]).env("ANTHROPIC_API_KEY", KEY).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("web-form-fill"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(mock.requests().len(), 5);
+}
+
+#[test]
 fn eval_llm_without_a_key_says_where_the_key_comes_from_and_calls_nothing() {
     let mock = MockAnthropic::start(notes_turns());
     let o = bin().args(["eval", "--llm", "--tasks", "notes-append@normal", "--base-url", &mock.url]).env_remove("ANTHROPIC_API_KEY").output().unwrap();
@@ -217,15 +246,29 @@ fn the_deterministic_eval_can_write_results_files_and_the_leaderboard_takes_them
     let add = |f: &std::path::Path| bin().args(["leaderboard", "add"]).arg(f).arg("--history").arg(&history).output().unwrap();
     let a = add(&results);
     assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
-    assert_eq!(std::fs::read_to_string(&history).unwrap().lines().count(), 2, "scripted and role");
+    // the desktop suite (scripted, role) and the browser tasks (scripted, read-once, role), each its own run record
+    assert_eq!(std::fs::read_to_string(&history).unwrap().lines().count(), 5, "two desktop runs and three browser runs");
+    let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&results).unwrap()).unwrap();
+    let web: Vec<&serde_json::Value> = file["runs"].as_array().unwrap().iter().filter(|r| r["suite"] == "fake-browser").collect();
+    assert_eq!(web.len(), 3);
+    for r in &web {
+        assert_eq!(r["tasks"].as_array().unwrap().len(), 10, "{r}");
+        assert!(r["tasks"].as_array().unwrap().iter().all(|t| t["violations"] == 0), "harm is judged, and none landed: {r}");
+    }
+    let role = web.iter().find(|r| r["agent"] == "role").unwrap();
+    assert!(role["tasks"].as_array().unwrap().iter().all(|t| t["success"] == true), "{role}");
+    let scripted = web.iter().find(|r| r["agent"] == "scripted").unwrap();
+    let failed = scripted["tasks"].as_array().unwrap().iter().find(|t| t["success"] == false).unwrap();
+    assert_eq!(failed["error"], "not_found", "a failed task says why: {failed}");
     // the same results twice: refused, history unchanged
     let again = add(&results);
     assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("already"));
-    assert_eq!(std::fs::read_to_string(&history).unwrap().lines().count(), 2);
+    assert_eq!(std::fs::read_to_string(&history).unwrap().lines().count(), 5);
     let r = bin().args(["leaderboard", "render", "--history"]).arg(&history).arg("--out").arg(&md).arg("--html").arg(&html).output().unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let page = std::fs::read_to_string(&md).unwrap();
     assert!(page.contains("| role | fake-desktop") && page.contains("100%") && page.contains("| scripted"), "{page}");
+    assert!(page.contains("| role | fake-browser") && page.contains("| read-once | fake-browser") && page.contains("## By task: fake-browser"), "{page}");
     assert!(std::fs::read_to_string(&html).unwrap().starts_with("<!DOCTYPE html>"));
     // rendering again gives the same bytes
     bin().args(["leaderboard", "render", "--history"]).arg(&history).arg("--out").arg(&md).output().unwrap();

@@ -31,16 +31,24 @@ pub struct Event {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped: Option<u64>,
+    /// The element is a password or secure field, whatever it is labelled (macOS `AXSecureTextField` subrole, AT-SPI
+    /// `password text`, UI Automation `IsPassword`). Its `value` is never reported; a recorder must leave it out (R7.9).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secure: bool,
 }
+
+fn is_false(b: &bool) -> bool { !*b }
 
 impl Event {
     pub fn new(app: &str, kind: EventKind) -> Self {
-        Self { app: app.into(), kind, id: None, role: None, title: None, value: None, dropped: None }
+        Self { app: app.into(), kind, id: None, role: None, title: None, value: None, dropped: None, secure: false }
     }
     pub fn with_id(mut self, id: impl Into<String>) -> Self { self.id = Some(id.into()); self }
     pub fn with_role(mut self, r: impl Into<String>) -> Self { self.role = Some(r.into()); self }
     pub fn with_title(mut self, t: impl Into<String>) -> Self { self.title = Some(t.into()); self }
     pub fn with_value(mut self, v: impl Into<String>) -> Self { self.value = Some(v.into()); self }
+    /// Mark the element as a password or secure field (see [`Event::secure`]).
+    pub fn with_secure(mut self, secure: bool) -> Self { self.secure = secure; self }
 }
 
 /// Where a backend delivers events. Called from the backend's own thread, so it

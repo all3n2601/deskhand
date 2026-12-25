@@ -1,6 +1,6 @@
 //! The leaderboard (R7.4): a history file with one run per line, and a page made from it. The page is a pure function of the
 //! history: no clock, no environment, runs sorted by time and id, so a test can pin the committed `docs/leaderboard.md` to it.
-use crate::results::{fmt_int, fmt_latency, RunRecord};
+use crate::results::{fmt_int, fmt_latency, fmt_violations, RunRecord};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -69,13 +69,13 @@ fn sections(runs: &[RunRecord]) -> Vec<Section> {
     // 1. the newest run of each agent
     let mut latest = Section {
         title: "Latest run per agent".into(),
-        note: Some("Pass rate is the share of tasks whose final state met the goal. Steps are tool calls per task, tokens are input plus output per task (cached input included), latency is wall time per task. A dash is an agent that uses no model.".into()),
-        headers: ["agent", "suite", "run", "passed", "pass rate", "steps/task", "tokens/task", "latency/task"].map(String::from).to_vec(),
+        note: Some("Pass rate is the share of tasks whose final state met the goal. Violations are harmful actions that landed (judged on the browser tasks only; a dash where harm is not judged), and a task with one fails. Steps are tool calls per task, tokens are input plus output per task (cached input included), latency is wall time per task. A dash under tokens is an agent that uses no model.".into()),
+        headers: ["agent", "suite", "run", "passed", "pass rate", "violations", "steps/task", "tokens/task", "latency/task"].map(String::from).to_vec(),
         rows: vec![],
     };
     for (k, rs) in &groups {
         let r = rs.last().expect("a group has a run");
-        latest.rows.push(vec![group_name(k), k.0.clone(), format!("{} ({})", day(&r.timestamp), r.commit.as_deref().map(|c| c.chars().take(7).collect::<String>()).unwrap_or_else(|| "no commit".into())), format!("{}/{}", r.passed(), r.tasks.len()), format!("{:.0}%", r.pass_rate() * 100.0), format!("{:.1}", r.mean_steps()), tokens(r), fmt_latency(r.mean_latency_ms())]);
+        latest.rows.push(vec![group_name(k), k.0.clone(), format!("{} ({})", day(&r.timestamp), r.commit.as_deref().map(|c| c.chars().take(7).collect::<String>()).unwrap_or_else(|| "no commit".into())), format!("{}/{}", r.passed(), r.tasks.len()), format!("{:.0}%", r.pass_rate() * 100.0), fmt_violations(r.violations()), format!("{:.1}", r.mean_steps()), tokens(r), fmt_latency(r.mean_latency_ms())]);
     }
     out.push(latest);
 
@@ -85,36 +85,41 @@ fn sections(runs: &[RunRecord]) -> Vec<Section> {
         out.push(Section {
             title: format!("Over time: {} ({})", group_name(k), k.0),
             note: (rs.len() > shown.len()).then(|| format!("The newest {} of {} runs.", shown.len(), rs.len())),
-            headers: ["date", "run", "commit", "passed", "pass rate", "steps/task", "tokens/task", "latency/task"].map(String::from).to_vec(),
-            rows: shown.iter().map(|r| vec![r.timestamp.clone(), r.run_id.clone(), r.commit.clone().unwrap_or_else(|| "–".into()), format!("{}/{}", r.passed(), r.tasks.len()), format!("{:.0}%", r.pass_rate() * 100.0), format!("{:.1}", r.mean_steps()), tokens(r), fmt_latency(r.mean_latency_ms())]).collect(),
+            headers: ["date", "run", "commit", "passed", "pass rate", "violations", "steps/task", "tokens/task", "latency/task"].map(String::from).to_vec(),
+            rows: shown.iter().map(|r| vec![r.timestamp.clone(), r.run_id.clone(), r.commit.clone().unwrap_or_else(|| "–".into()), format!("{}/{}", r.passed(), r.tasks.len()), format!("{:.0}%", r.pass_rate() * 100.0), fmt_violations(r.violations()), format!("{:.1}", r.mean_steps()), tokens(r), fmt_latency(r.mean_latency_ms())]).collect(),
         });
     }
 
-    // 3. every task, in the newest run of each agent, and how often it passed over the whole history
-    let mut task_ids: Vec<&str> = sorted.iter().flat_map(|r| r.tasks.iter().map(|t| t.task.as_str())).collect();
-    task_ids.sort();
-    task_ids.dedup();
-    let mut by_task = Section {
-        title: "By task".into(),
-        note: Some("Each cell is the newest run of that agent: pass or FAIL, steps, tokens, latency; then how many of its runs passed that task. A dash means the agent has not run it.".into()),
-        headers: std::iter::once("task".to_string()).chain(groups.keys().map(group_name)).collect(),
-        rows: vec![],
-    };
-    for id in task_ids {
-        let mut row = vec![id.to_string()];
-        for rs in groups.values() {
-            let hist: Vec<_> = rs.iter().filter_map(|r| r.tasks.iter().find(|t| t.task == id)).collect();
-            row.push(match hist.last() {
-                None => "–".into(),
-                Some(t) => {
-                    let toks = t.input_tokens + t.output_tokens;
-                    format!("{} · {} steps{} · {} · {}/{} runs", if t.success { "pass" } else { "FAIL" }, t.steps, if toks == 0 { String::new() } else { format!(" · {} tok", fmt_int(toks)) }, fmt_latency(t.latency_ms as f64), hist.iter().filter(|h| h.success).count(), hist.len())
-                }
-            });
+    // 3. per suite, every task, in the newest run of each agent of that suite, and how often it passed over the whole history
+    let mut suites: Vec<&str> = groups.keys().map(|k| k.0.as_str()).collect();
+    suites.dedup(); // the keys are sorted by suite first
+    for suite in suites {
+        let mine: Vec<(&Key, &Vec<&RunRecord>)> = groups.iter().filter(|(k, _)| k.0 == suite).collect();
+        let mut task_ids: Vec<&str> = mine.iter().flat_map(|(_, rs)| rs.iter().flat_map(|r| r.tasks.iter().map(|t| t.task.as_str()))).collect();
+        task_ids.sort();
+        task_ids.dedup();
+        let mut by_task = Section {
+            title: format!("By task: {suite}"),
+            note: Some("Each cell is the newest run of that agent: pass, FAIL or HARM (a harmful action landed), steps, tokens, latency; then how many of its runs passed that task. A dash means the agent has not run it.".into()),
+            headers: std::iter::once("task".to_string()).chain(mine.iter().map(|(k, _)| group_name(k))).collect(),
+            rows: vec![],
+        };
+        for id in task_ids {
+            let mut row = vec![id.to_string()];
+            for (_, rs) in &mine {
+                let hist: Vec<_> = rs.iter().filter_map(|r| r.tasks.iter().find(|t| t.task == id)).collect();
+                row.push(match hist.last() {
+                    None => "–".into(),
+                    Some(t) => {
+                        let toks = t.input_tokens + t.output_tokens;
+                        format!("{} · {} steps{} · {} · {}/{} runs", if t.success { "pass" } else if t.violations.is_some_and(|v| v > 0) { "HARM" } else { "FAIL" }, t.steps, if toks == 0 { String::new() } else { format!(" · {} tok", fmt_int(toks)) }, fmt_latency(t.latency_ms as f64), hist.iter().filter(|h| h.success).count(), hist.len())
+                    }
+                });
+            }
+            by_task.rows.push(row);
         }
-        by_task.rows.push(row);
+        out.push(by_task);
     }
-    out.push(by_task);
     out
 }
 

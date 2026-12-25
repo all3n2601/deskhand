@@ -1,0 +1,16 @@
+#!/bin/sh
+# Started by the sandbox entrypoint once the desktop is up (stdout and stderr go to the container's stderr). Starts the
+# app and returns at once or stays: the entrypoint runs it in the background either way, and waits for the names in
+# DESKHAND_SANDBOX_WAIT to be listed before deskhand starts.
+exec python3 -c '
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+GLib.set_prgname("smoke-own-app")
+GLib.set_application_name("smoke-own-app")
+win = Gtk.Window(title="smoke-own-app")
+win.add(Gtk.Button(label="Own button"))
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+Gtk.main()
+'

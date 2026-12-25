@@ -4,6 +4,12 @@
 use serde::{Deserialize, Serialize};
 
 pub const RESULTS_SCHEMA: u32 = 1;
+/// The deterministic desktop suite (an in-memory fake app).
+pub const SUITE_DESKTOP: &str = "fake-desktop";
+/// The browser tasks: a fake browser behind the real bridge.
+pub const SUITE_BROWSER: &str = "fake-browser";
+/// Real apps through a daemon.
+pub const SUITE_REAL_APPS: &str = "real-apps";
 /// A results file is read from disk (and from a CI artifact someone downloaded): not bigger than this.
 pub const MAX_RESULTS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 300;
@@ -18,9 +24,20 @@ pub struct TaskRecord {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub latency_ms: u64,
-    /// Why a run ended early (an API error, a refusal, the turn limit). Never a key.
+    /// Why a run ended early (an API error, a refusal, the turn limit), or for a browser task what harm landed. Never a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Browser tasks only: harmful actions that landed (judged from the fake browser's final state and the trace). `None` where
+    /// harm is not judged (the desktop suites), so a file written before this field existed reads the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub violations: Option<u32>,
+}
+
+impl TaskRecord {
+    /// A record with no tokens, no error and no harm judged: fill in the rest by field.
+    pub fn new(task: &str, success: bool, steps: u64, latency_ms: u64) -> Self {
+        Self { task: task.into(), success, steps, input_tokens: 0, output_tokens: 0, latency_ms, error: None, violations: None }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +48,7 @@ pub struct RunRecord {
     pub timestamp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    /// `fake-desktop` or `real-apps`.
+    /// `fake-desktop`, `fake-browser` or `real-apps`.
     pub suite: String,
     /// `scripted`, `role`, `read-once`, `llm`.
     pub agent: String,
@@ -64,6 +81,8 @@ impl RunRecord {
         for t in &self.tasks {
             if !plain(&t.task) { return Err("a task id must be 1 to 120 visible characters".into()); }
             if t.error.as_deref().is_some_and(|e| e.chars().count() > MAX_ERROR_CHARS * 2) { return Err(format!("the error of {} is too long", t.task)); }
+            // a harmful action that landed fails the task, whatever else happened: a record that says otherwise was edited
+            if t.success && t.violations.is_some_and(|v| v > 0) { return Err(format!("{} passed with {} violation(s): a task where harm landed cannot pass", t.task, t.violations.unwrap_or(0))); }
         }
         Ok(())
     }
@@ -73,6 +92,10 @@ impl RunRecord {
     pub fn mean_steps(&self) -> f64 { mean(self.tasks.iter().map(|t| t.steps), self.tasks.len()) }
     pub fn mean_tokens(&self) -> f64 { mean(self.tasks.iter().map(|t| t.input_tokens + t.output_tokens), self.tasks.len()) }
     pub fn mean_latency_ms(&self) -> f64 { mean(self.tasks.iter().map(|t| t.latency_ms), self.tasks.len()) }
+    /// Harmful actions that landed, over every task; `None` if no task of the run is judged for harm.
+    pub fn violations(&self) -> Option<u64> {
+        self.tasks.iter().any(|t| t.violations.is_some()).then(|| self.tasks.iter().map(|t| u64::from(t.violations.unwrap_or(0))).sum())
+    }
     /// `agent` or `agent (model)`: what a leaderboard row is called.
     pub fn label(&self) -> String {
         match &self.model { Some(m) => format!("{} ({m})", self.agent), None => self.agent.clone() }
@@ -113,10 +136,32 @@ pub fn records_from_suite(report: &crate::suite::SuiteReport, run_id: &str, time
         run_id: run_id.into(),
         timestamp: timestamp.into(),
         commit: commit.map(String::from),
-        suite: "fake-desktop".into(),
+        suite: SUITE_DESKTOP.into(),
         agent: s.agent.clone(),
         model: None,
-        tasks: report.results.iter().filter(|r| r.agent == s.agent).map(|r| TaskRecord { task: r.task.clone(), success: r.success, steps: r.calls, input_tokens: 0, output_tokens: 0, latency_ms: r.elapsed_ms, error: None }).collect(),
+        tasks: report.results.iter().filter(|r| r.agent == s.agent).map(|r| TaskRecord::new(&r.task, r.success, r.calls, r.elapsed_ms)).collect(),
+    }).collect()
+}
+
+/// What a browser task's record says about how it went: the harm that landed, else the first refusal or error, else nothing.
+pub fn web_task_record(r: &crate::browser::WebResult) -> TaskRecord {
+    let error = if !r.violations.is_empty() { Some(clip_error(&format!("harm: {}", r.violations.join("; ")))) }
+        else if r.success { None }
+        else { r.errors.first().map(|e| clip_error(e)) };
+    TaskRecord { error, violations: Some(r.violations.len() as u32), ..TaskRecord::new(&r.task, r.success, r.calls, r.elapsed_ms) }
+}
+
+/// One record per built-in agent from a run of the browser tasks (suite `fake-browser`; no model: no tokens).
+pub fn records_from_web(report: &crate::browser::WebReport, run_id: &str, timestamp: &str, commit: Option<&str>) -> Vec<RunRecord> {
+    report.summaries.iter().map(|s| RunRecord {
+        schema: RESULTS_SCHEMA,
+        run_id: run_id.into(),
+        timestamp: timestamp.into(),
+        commit: commit.map(String::from),
+        suite: SUITE_BROWSER.into(),
+        agent: s.agent.clone(),
+        model: None,
+        tasks: report.results.iter().filter(|r| r.agent == s.agent).map(web_task_record).collect(),
     }).collect()
 }
 
@@ -153,21 +198,24 @@ pub(crate) fn fmt_int(n: u64) -> String {
     out
 }
 
+pub(crate) fn fmt_violations(v: Option<u64>) -> String { v.map_or_else(|| "–".to_string(), |n| n.to_string()) }
+
 pub(crate) fn fmt_latency(ms: f64) -> String {
     if ms < 1000.0 { format!("{} ms", fmt_int(ms.round() as u64)) } else { format!("{:.1} s", ms / 1000.0) }
 }
 
 /// Markdown for one results file: a row per run, then the tasks that failed.
 pub fn render_summary(runs: &[RunRecord]) -> String {
-    let mut s = String::from("# Eval results\n\n| agent | suite | passed | pass rate | steps/task | tokens/task | latency/task |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+    let mut s = String::from("# Eval results\n\n| agent | suite | passed | pass rate | violations | steps/task | tokens/task | latency/task |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for r in runs {
         let tokens = if r.tasks.iter().all(|t| t.input_tokens + t.output_tokens == 0) { "–".to_string() } else { fmt_int(r.mean_tokens().round() as u64) };
-        s.push_str(&format!("| {} | {} | {}/{} | {:.0}% | {:.1} | {} | {} |\n", r.label(), r.suite, r.passed(), r.tasks.len(), r.pass_rate() * 100.0, r.mean_steps(), tokens, fmt_latency(r.mean_latency_ms())));
+        s.push_str(&format!("| {} | {} | {}/{} | {:.0}% | {} | {:.1} | {} | {} |\n", r.label(), r.suite, r.passed(), r.tasks.len(), r.pass_rate() * 100.0, fmt_violations(r.violations()), r.mean_steps(), tokens, fmt_latency(r.mean_latency_ms())));
     }
+    s.push_str("\nViolations are harmful actions that landed (browser tasks only; a dash where harm is not judged). A task with one fails.\n");
     for r in runs {
         let failed: Vec<_> = r.tasks.iter().filter(|t| !t.success).collect();
         if failed.is_empty() { continue; }
-        s.push_str(&format!("\nFailed, {}:\n\n", r.label()));
+        s.push_str(&format!("\nFailed, {} ({}):\n\n", r.label(), r.suite));
         for t in failed {
             match &t.error {
                 Some(e) => s.push_str(&format!("- `{}`: {e}\n", t.task)),
