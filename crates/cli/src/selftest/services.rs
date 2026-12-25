@@ -50,6 +50,9 @@ pub trait Services {
     fn front_app(&mut self) -> Option<String>;
     /// Whether an app of this name runs now.
     fn app_running(&mut self, app: &str) -> bool;
+    /// Whether a window of `app` whose title holds `title_has` is on the Space in front (`None`: cannot tell). Behind a
+    /// full-screen app, TextEdit's windows sit on another Space, where accessibility lists only the window it brought forward last.
+    fn on_this_space(&mut self, app: &str, title_has: &str) -> Option<bool>;
     /// Whether a person can answer (stdin is a terminal).
     fn interactive(&self) -> bool;
     /// A yes/no question; anything but `y`/`yes` is no.

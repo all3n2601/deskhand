@@ -1,7 +1,8 @@
-//! R7.6: two sessions, two TextEdit windows (the scratch document and the window File > New opened), through the path an agent
-//! uses: `manage_window` with op `lease` / `release`. Each session leases one window; the second cannot lease the first's
-//! (`locked`); `list_windows` names the holders; the first edits its own window; the second's edit there is refused
-//! (`no_lease`); both release. Skipped when there is only one window (run the menus check first).
+//! R7.6: two sessions, two TextEdit windows (the scratch document and an empty window this check opens with File > New and
+//! closes at the end), through the path an agent uses: `manage_window` with op `lease` / `release`. Each session leases one
+//! window; the second cannot lease the first's (`locked`); `list_windows` names the holders; the first edits its own window; the
+//! second's edit there is refused (`no_lease`); both release. Skipped when TextEdit's windows are on another Space (behind a
+//! full-screen terminal accessibility lists only one of them); a failure when the second window is not listed otherwise.
 //!
 //! Ids: the window ids passed to `lease` are the ids `list_windows` gives, which are the windows' ids in `read_tree` (#166). Each
 //! session reads the tree itself before it acts, so the element ids it uses are its own and lie inside the leased window; no
@@ -37,11 +38,43 @@ fn first(r: &Reply) -> &str { r.text.lines().next().unwrap_or("") }
 
 fn go(ctx: &mut Ctx) -> Step<Verdict> {
     let token = ctx.scratch()?.token.clone();
-    let ws = windows(&ctx.tool("list_windows", json!({"app": APP})).text);
-    let Some(mine) = ws.iter().find(|w| w.title.contains(&token)).cloned() else { return Ok(Verdict::fail("the scratch document's window is not listed")) };
-    let Some(other) = ws.iter().find(|w| w.id != mine.id).cloned() else {
-        return Ok(Verdict::skip("only one TextEdit window: the menus check (File > New) makes the second; run it first"));
+    if !ctx.ensure_doc() { return Ok(Verdict::fail("the scratch document's window is not listed")); }
+    let before = windows(&ctx.tool("list_windows", json!({"app": APP})).text);
+    // a second window: one already listed, or one of its own (File > New, closed at the end), so this check does not depend
+    // on what an earlier one left open
+    let mut ws = before.clone();
+    let mut made = None;
+    let mut menu = None;
+    let existing = before.iter().find(|w| !w.title.contains(&token)).cloned();
+    if existing.is_none() {
+        menu = Some(ctx.tool("menu_action", json!({"app": APP, "path": ["File", "New"]})));
+        for _ in 0..10 {
+            ws = windows(&ctx.tool("list_windows", json!({"app": APP})).text);
+            made = super::menus::new_window(&before, &ws);
+            if made.is_some() { break; }
+            ctx.svc.sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    let other = existing.or_else(|| made.clone());
+    let v = match (ws.iter().find(|w| w.title.contains(&token)).cloned(), other) {
+        (Some(mine), Some(other)) => leases(ctx, &token, &mine, &other),
+        _ if ctx.off_space() => Ok(Verdict::skip(crate::selftest::OFF_SPACE)),
+        (None, Some(_)) => Ok(Verdict::fail("after File > New the scratch document's window is no longer listed, and the window server does not say it is on another Space")),
+        (_, None) => Ok(Verdict::fail(format!("File > New did not give a second listed window: {}", menu.as_ref().map(first).unwrap_or_default()))),
     };
+    if let Some(w) = made {
+        // ids are positions: find it again by title before closing it
+        let now = windows(&ctx.tool("list_windows", json!({"app": APP})).text);
+        let id = now.iter().find(|x| x.title == w.title).map(|x| x.id.clone()).unwrap_or(w.id);
+        let c = ctx.tool("manage_window", json!({"app": APP, "id": id, "title": w.title, "op": "close"}));
+        if c.error { ctx.svc.tell(&format!("r7.6: the window it opened ({}) did not close: {}", w.title, first(&c))); }
+    }
+    ctx.ensure_doc();
+    v
+}
+
+fn leases(ctx: &mut Ctx, token: &str, mine: &desk::Win, other: &desk::Win) -> Step<Verdict> {
+    let token = token.to_string();
     let mut a = ctx.svc.session("selftest-lease-a").map_err(Verdict::fail)?;
     let mut b = ctx.svc.session("selftest-lease-b").map_err(Verdict::fail)?;
     let la = ctx.tool_on(&mut *a, "lease-a", "manage_window", lease_args(&mine.id, true));

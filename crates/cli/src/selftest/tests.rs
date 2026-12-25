@@ -88,6 +88,8 @@ struct FakeSvc {
     run_answer: CmdOut,
     repo: Option<PathBuf>,
     real_daemon: Option<PathBuf>,
+    /// What `on_this_space` answers.
+    space: Option<bool>,
 }
 
 /// A fake whose base is a test's own temp directory removes it when the test ends, passed or failed.
@@ -102,7 +104,7 @@ impl FakeSvc {
         Self {
             base, front: vec!["Terminal".into()], front_calls: 0, change_front_at: None, interactive: true, answers: VecDeque::new(),
             told: vec![], asked: vec![], handler: friendly(), use_engine: false, started: false, textedit_running: false,
-            cleanup: Cleanup::default(), fg_running: false, ran: vec![], run_answer: CmdOut { status: Some(0), ..CmdOut::default() }, repo: None, real_daemon: None,
+            cleanup: Cleanup::default(), fg_running: false, ran: vec![], run_answer: CmdOut { status: Some(0), ..CmdOut::default() }, repo: None, real_daemon: None, space: Some(true),
         }
     }
 }
@@ -114,6 +116,7 @@ impl Services for FakeSvc {
         self.front.first().cloned()
     }
     fn app_running(&mut self, app: &str) -> bool { app == APP && self.textedit_running }
+    fn on_this_space(&mut self, _app: &str, _t: &str) -> Option<bool> { self.space }
     fn interactive(&self) -> bool { self.interactive }
     fn ask(&mut self, q: &str) -> bool { self.asked.push(q.to_string()); self.answers.pop_front().unwrap_or(false) }
     fn tell(&mut self, m: &str) { self.told.push(m.to_string()); }
@@ -1020,4 +1023,214 @@ fn the_secret_check_needs_the_unbound_name_refused_by_the_policy() {
     let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None, include_real_daemon: false };
     let v = (c.run)(&mut ctx);
     assert_eq!(v.status, Status::Fail, "any error is not the policy refusal: {}", v.reason);
+}
+
+// ---------------------------------------------------------------- TextEdit on another Space (macOS live pass, 24 December 2026)
+
+/// A scripted TextEdit whose windows can be on another Space than the front app's. There accessibility lists only the window
+/// TextEdit brought forward last (and none once that one closes), which is what the first live pass met behind a full-screen
+/// terminal: File > New listed "Untitled 44" and the scratch document was no longer listed. Opening the document again brings it
+/// forward. `Open…` shows a panel only on the Space in front.
+/// `blank`: off the Space in front, the listed window closed and nothing is listed (measured), until a window is brought forward.
+struct Sim { wins: Vec<String>, off_space: bool, next: u32, ocr_timeouts: u32, panel: bool, blank: bool }
+
+fn sim(off_space: bool) -> (Rc<RefCell<Sim>>, Handler) {
+    let doc = format!("deskhand-selftest-{TOKEN}.txt");
+    let st = Rc::new(RefCell::new(Sim { wins: vec![doc.clone()], off_space, next: 44, ocr_timeouts: 0, panel: false, blank: false }));
+    let s2 = st.clone();
+    let h: Handler = Rc::new(RefCell::new(move |name: &str, a: &Value| {
+        let mut s = s2.borrow_mut();
+        let listed: Vec<String> = if s.blank { vec![] } else if s.off_space { s.wins.last().cloned().into_iter().collect() } else { s.wins.clone() };
+        match name {
+            "list_windows" => {
+                let mut out = format!("{} window(s) of TextEdit\n", listed.len());
+                for (i, w) in listed.iter().enumerate() { out.push_str(&format!("[{i}] {w:?} @0,0 10x10\n")); }
+                Reply::ok(out)
+            }
+            "read_tree" => {
+                let mut out = String::from("version 1\ne1 Application \"TextEdit\"\n");
+                for (i, w) in listed.iter().enumerate() { out.push_str(&format!(" e{} Window {w:?}\n  e{} TextArea = \"QUICK BROWN FOX\"\n", 2 + 2 * i, 3 + 2 * i)); }
+                Reply::ok(out)
+            }
+            "menu_list" => Reply::ok("menu bar: \"File\" \"Edit\"\n- \"New\"\n"),
+            "menu_action" if a["path"][1] == "New" => {
+                let t = format!("Untitled {}", s.next);
+                s.next += 1;
+                s.wins.push(t);
+                s.blank = false;
+                Reply::ok("chose File > New without opening the menu (NOT verified, via ax)")
+            }
+            "menu_action" => { s.panel = !s.off_space; Reply::ok("chose File > Open… (NOT verified, via ax)") }
+            "file_picker_state" if s.panel => Reply::ok("picker_id=abc window=0"),
+            "file_picker_state" => Reply::err("error: not_found: no accessible native Open panel is linked to the requested app or window"),
+            "manage_window" if a["op"] == "close" => {
+                let t = a["title"].as_str().unwrap_or_default().to_string();
+                if !listed.contains(&t) { return Reply::err("error: not_found: no such window"); }
+                s.wins.retain(|w| *w != t);
+                s.blank = s.off_space;
+                Reply::ok("closed; verified")
+            }
+            "open_resource" => {
+                s.wins.retain(|w| *w != doc);
+                s.wins.push(doc.clone());
+                s.blank = false;
+                Reply::ok("opened in the background")
+            }
+            "ocr" if s.ocr_timeouts > 0 => { s.ocr_timeouts -= 1; Reply::err("error: timeout: the daemon did not answer in time") }
+            "ocr" => Reply::ok("[o2] AXPixelText \"THE QUICK BROWN FOX\""),
+            _ => Reply::ok("ok"),
+        }
+    }));
+    (st, h)
+}
+
+fn sim_svc(name: &str, off_space: bool) -> (FakeSvc, Rc<RefCell<Sim>>) {
+    let mut svc = FakeSvc::new(tmp_path(name));
+    svc.started = true;
+    svc.space = Some(!off_space);
+    let (st, h) = sim(off_space);
+    svc.handler = h;
+    (svc, st)
+}
+
+fn tools_called<'a>(calls: &'a [Value], tool: &str) -> Vec<&'a Value> { calls.iter().filter(|c| c["tool"] == tool).collect() }
+
+#[test]
+fn a_new_window_is_told_by_title_not_by_position() {
+    let w = |id: &str, t: &str| super::desk::Win { id: id.into(), title: t.into(), bounds: None };
+    let doc = w("0", "doc.txt");
+    let one = std::slice::from_ref(&doc);
+    assert_eq!(checks::new_window(one, &[w("0", "Untitled 44")]).map(|x| x.title), Some("Untitled 44".into()), "a window that replaced the listed one is new");
+    assert_eq!(checks::new_window(one, &[w("0", "Untitled"), w("1", "doc.txt")]).map(|x| x.title), Some("Untitled".into()));
+    assert_eq!(checks::new_window(&[w("0", "Untitled")], &[w("0", "Untitled"), w("1", "Untitled")]).map(|x| x.id), Some("0".into()), "a second window of the same title is new");
+    assert!(checks::new_window(one, one).is_none());
+    assert!(checks::new_window(&[doc.clone(), w("1", "Untitled")], &[w("0", "Untitled")]).is_none(), "a window that went is not a new one");
+}
+
+#[test]
+fn the_menus_check_reads_file_new_back_and_puts_textedit_back_on_either_space() {
+    for off in [false, true] {
+        let (mut svc, st) = sim_svc(if off { "menus-off" } else { "menus-on" }, off);
+        let desk = svc.session("x").unwrap();
+        let (v, calls, _) = ctx_run("r1.6-menus", &mut svc, desk);
+        assert_eq!(v.status, Status::Pass, "off space {off}: {}", v.reason);
+        assert!(v.reason.contains("Untitled 44") && v.reason.contains("closed"), "{}", v.reason);
+        let close = tools_called(&calls, "manage_window");
+        assert_eq!(close.len(), 1, "{calls:?}");
+        assert_eq!(close[0]["args"]["title"], "Untitled 44", "closed by its title, the window it made and no other");
+        assert_eq!(st.borrow().wins, [format!("deskhand-selftest-{TOKEN}.txt")], "TextEdit is left as setup left it");
+        assert_eq!(tools_called(&calls, "open_resource").len(), usize::from(off), "the document is opened again only when it is no longer listed");
+    }
+}
+
+#[test]
+fn the_menus_check_fails_when_no_new_window_is_listed() {
+    let (mut svc, _st) = sim_svc("menus-none", false);
+    let quiet: Handler = Rc::new(RefCell::new(|name: &str, _a: &Value| match name {
+        "list_windows" => Reply::ok(format!("1 window\n[0] \"deskhand-selftest-{TOKEN}.txt\" @0,0 1x1\n")),
+        "menu_list" => Reply::ok("\"File\" \"Edit\" \"New\""),
+        _ => Reply::ok("chose File > New (NOT verified)"),
+    }));
+    svc.handler = quiet;
+    let desk = svc.session("x").unwrap();
+    let (v, calls, _) = ctx_run("r1.6-menus", &mut svc, desk);
+    assert_eq!(v.status, Status::Fail, "{}", v.reason);
+    assert!(tools_called(&calls, "manage_window").is_empty(), "nothing it did not make is closed");
+}
+
+#[test]
+fn the_lease_check_makes_its_own_second_window_and_skips_only_off_space() {
+    // off the Space in front: File > New hides the document, the window server says why: skipped, and put back
+    let (mut svc, st) = sim_svc("leases-off", true);
+    let desk = svc.session("x").unwrap();
+    let (v, calls, _) = ctx_run("r7.6-window-leases", &mut svc, desk);
+    assert_eq!(v.status, Status::Skip, "{}", v.reason);
+    assert!(v.reason.contains("another Space"), "{}", v.reason);
+    assert_eq!(st.borrow().wins, [format!("deskhand-selftest-{TOKEN}.txt")], "the window it made is closed and the document listed");
+    assert!(tools_called(&calls, "manage_window").iter().all(|c| c["args"]["op"] == "close"), "no lease is taken when two windows cannot be seen");
+    // the same listing with the window server saying the windows are on this Space: a failure, not a skip
+    let (mut svc, _st) = sim_svc("leases-unknown", true);
+    svc.space = None;
+    let desk = svc.session("x").unwrap();
+    let (v, _, _) = ctx_run("r7.6-window-leases", &mut svc, desk);
+    assert_eq!(v.status, Status::Fail, "cannot tell is not a reason to skip: {}", v.reason);
+    // on the Space in front both are listed: the leases are taken on the document and the window it made
+    let (mut svc, st) = sim_svc("leases-on", false);
+    let desk = svc.session("x").unwrap();
+    let (_v, calls, _) = ctx_run("r7.6-window-leases", &mut svc, desk);
+    let leased: Vec<_> = tools_called(&calls, "manage_window").iter().filter(|c| c["args"]["op"] == "lease").map(|c| c["args"]["id"].clone()).collect();
+    assert_eq!(leased.first(), Some(&json!("0")), "{calls:?}");
+    assert_eq!(leased.get(1), Some(&json!("1")), "{calls:?}");
+    assert_eq!(st.borrow().wins, [format!("deskhand-selftest-{TOKEN}.txt")], "the window it made is closed");
+}
+
+#[test]
+fn the_file_picker_check_skips_only_when_textedit_is_on_another_space() {
+    let (mut svc, _st) = sim_svc("picker-off", true);
+    let desk = svc.session("x").unwrap();
+    let (v, _, _) = ctx_run("r3.10-file-picker", &mut svc, desk);
+    assert_eq!(v.status, Status::Skip, "{}", v.reason);
+    assert!(v.reason.contains("another Space"), "{}", v.reason);
+    let (mut svc, _st) = sim_svc("picker-gone", true);
+    svc.space = Some(true);
+    let desk = svc.session("x").unwrap();
+    let (v, _, _) = ctx_run("r3.10-file-picker", &mut svc, desk);
+    assert_eq!(v.status, Status::Fail, "a panel that is not there on the Space in front is a failure: {}", v.reason);
+    // found, but the file can only be reached with Go to Folder, which needs the panel in front: skipped, the panel cancelled
+    let (mut svc, st) = sim_svc("picker-front", false);
+    let inner = svc.handler.clone();
+    svc.handler = Rc::new(RefCell::new(move |name: &str, a: &Value| {
+        if name == "file_picker_choose" && a.get("path").is_some() { return Reply::err("error: foreground_required: the file is not shown selected and the panel has no path field open"); }
+        (inner.borrow_mut())(name, a)
+    }));
+    let desk = svc.session("x").unwrap();
+    let (v, calls, _) = ctx_run("r3.10-file-picker", &mut svc, desk);
+    assert_eq!(v.status, Status::Skip, "{}", v.reason);
+    assert!(v.reason.contains("in front"), "{}", v.reason);
+    assert!(calls.iter().any(|c| c["tool"] == "file_picker_choose" && c["args"]["action"] == "cancel"), "the panel is cancelled: {calls:?}");
+    assert!(st.borrow().panel, "the sim showed the panel");
+    // any other refusal of the choice is a failure
+    let (mut svc, _st) = sim_svc("picker-verify", false);
+    let inner = svc.handler.clone();
+    svc.handler = Rc::new(RefCell::new(move |name: &str, a: &Value| {
+        if name == "file_picker_choose" && a.get("path").is_some() { return Reply::err("error: verify_failed: the panel never showed the file selected"); }
+        (inner.borrow_mut())(name, a)
+    }));
+    let desk = svc.session("x").unwrap();
+    let (v, _, _) = ctx_run("r3.10-file-picker", &mut svc, desk);
+    assert_eq!(v.status, Status::Fail, "{}", v.reason);
+}
+
+#[test]
+fn ocr_is_asked_again_only_while_vision_is_loading() {
+    let (mut svc, st) = sim_svc("ocr-warm", false);
+    st.borrow_mut().ocr_timeouts = 2;
+    let desk = svc.session("x").unwrap();
+    let (v, calls, _) = ctx_run("r2.5-r2.6-screen", &mut svc, desk);
+    assert_eq!(tools_called(&calls, "ocr").len(), 3, "{calls:?}");
+    assert_eq!(v.evidence["ocr_found_marker"], json!(true), "{}", v.reason);
+    let (mut svc, st) = sim_svc("ocr-cold", false);
+    st.borrow_mut().ocr_timeouts = 99;
+    let desk = svc.session("x").unwrap();
+    let (v, calls, _) = ctx_run("r2.5-r2.6-screen", &mut svc, desk);
+    assert_eq!(tools_called(&calls, "ocr").len(), 4, "a bound on the retries");
+    assert_eq!(v.status, Status::Fail);
+    let (mut svc, _st) = sim_svc("ocr-other", false);
+    svc.handler = Rc::new(RefCell::new(|name: &str, _a: &Value| if name == "ocr" { Reply::err("error: permission_denied: Screen Recording") } else { Reply::ok("ok") }));
+    let desk = svc.session("x").unwrap();
+    let (_v, calls, _) = ctx_run("r2.5-r2.6-screen", &mut svc, desk);
+    assert_eq!(tools_called(&calls, "ocr").len(), 1, "any other error is the answer");
+}
+
+#[test]
+fn a_check_after_another_window_came_and_went_still_finds_the_document() {
+    // off the Space in front, a window opened and closed by an earlier check left no TextEdit window listed
+    let (mut svc, st) = sim_svc("refind", true);
+    st.borrow_mut().blank = true;
+    let desk = svc.session("x").unwrap();
+    let s = Scratch::plan(&svc.base, TOKEN);
+    let mut ctx = Ctx { svc: &mut svc, desk: Some(desk), scratch: Some(&s), calls: vec![], fg_steps: 0, fg_total_before: 0, front: None, include_real_daemon: false };
+    let a = ctx.doc_area().expect("found again");
+    assert_eq!(a.role, "TextArea");
+    assert!(tools_called(&ctx.calls, "open_resource").len() == 1, "opened again, in the background, once");
 }

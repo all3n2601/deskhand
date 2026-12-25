@@ -1,13 +1,22 @@
 //! R1.6: the menu tools on TextEdit in the background: the menu bar, the File menu, and File > New, which opens a second
-//! (untitled, empty) window. That window stays for the window-lease check and goes when TextEdit quits at the end.
+//! (untitled, empty) window. `menu_action` cannot read back what a menu choice did, so the check does: a window that was not
+//! listed before is listed after. It then closes that window (it is empty: no question to save) and makes sure the scratch
+//! document is listed again, so the checks after this one find TextEdit as setup left it.
 use super::{done, Step};
-use crate::selftest::desk::windows;
+use crate::selftest::desk::{windows, Win};
 use crate::selftest::model::Verdict;
 use crate::selftest::{Ctx, APP};
 use serde_json::json;
 use std::time::Duration;
 
 pub fn run(ctx: &mut Ctx) -> Verdict { done(go(ctx)) }
+
+/// The first window in `after` that `before` did not have: its title is listed more times after than before. Windows are told
+/// apart by title because ids are positions, which a new window renumbers.
+pub fn new_window(before: &[Win], after: &[Win]) -> Option<Win> {
+    let n = |ws: &[Win], t: &str| ws.iter().filter(|w| w.title == t).count();
+    after.iter().find(|w| n(after, &w.title) > n(before, &w.title)).cloned()
+}
 
 fn go(ctx: &mut Ctx) -> Step<Verdict> {
     ctx.scratch()?;
@@ -19,15 +28,33 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
     if file.error || !file.text.contains("New") {
         return Ok(Verdict::fail(format!("menu_list of File has no New: {}", super::screen::first_line(&file.text))).with("file_menu", file.text));
     }
-    let n0 = windows(&ctx.tool("list_windows", json!({"app": APP})).text).len();
+    let before = windows(&ctx.tool("list_windows", json!({"app": APP})).text);
     let act = ctx.tool("menu_action", json!({"app": APP, "path": ["File", "New"]}));
-    let mut n1 = n0;
+    let mut after = before.clone();
+    let mut made = None;
     for _ in 0..10 {
-        n1 = windows(&ctx.tool("list_windows", json!({"app": APP})).text).len();
-        if n1 > n0 { break; }
+        after = windows(&ctx.tool("list_windows", json!({"app": APP})).text);
+        made = new_window(&before, &after);
+        if made.is_some() { break; }
         ctx.svc.sleep(Duration::from_millis(500));
     }
-    Ok(Verdict::check(!act.error && n1 > n0, "listed the menu bar and File, and File > New opened a window in the background",
-        format!("File > New: {} ({} window(s) before, {} after; some apps act on a menu only in front)", super::screen::first_line(&act.text), n0, n1))
-        .with("menu_bar", bar.text).with("file_menu", file.text).with("windows_before", n0).with("windows_after", n1))
+    // put TextEdit back as it was: the new window closed, the scratch document listed
+    let closed = made.as_ref().map(|w| ctx.tool("manage_window", json!({"app": APP, "id": w.id, "title": w.title, "op": "close"})));
+    let doc_back = ctx.ensure_doc();
+    let titles = |ws: &[Win]| ws.iter().map(|w| format!("{:?}", w.title)).collect::<Vec<_>>().join(", ");
+    let mut put_back = vec![];
+    match closed.as_ref() {
+        Some(c) if c.error => put_back.push(format!("closing the new window failed: {}", super::screen::first_line(&c.text))),
+        Some(_) => put_back.push("the new window was closed".to_string()),
+        None => {}
+    }
+    put_back.push(if doc_back { "the scratch document is listed".into() } else { "the scratch document is NOT listed afterwards".to_string() });
+    let put_back = put_back.join(", ");
+    let ok = !act.error && made.is_some();
+    Ok(Verdict::check(ok,
+        format!("listed the menu bar and File; File > New opened {:?} in the background, read back by list_windows; {put_back}", made.as_ref().map(|w| w.title.as_str()).unwrap_or_default()),
+        format!("File > New: {}; no new window was listed (windows before: [{}], after: [{}]; some apps act on a menu only in front); {put_back}",
+            super::screen::first_line(&act.text), titles(&before), titles(&after)))
+        .with("menu_bar", bar.text).with("file_menu", file.text).with("windows_before", before.len()).with("windows_after", after.len())
+        .with("new_window", made.map(|w| w.title).unwrap_or_default()).with("menu_answer", act.text))
 }

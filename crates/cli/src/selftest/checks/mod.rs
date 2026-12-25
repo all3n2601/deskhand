@@ -28,6 +28,8 @@ pub const USER_STOP_ID: &str = "r4.3-user-stop";
 #[cfg(test)]
 pub use file_picker::picker_id;
 #[cfg(test)]
+pub use menus::new_window;
+#[cfg(test)]
 pub use yield_human::tally;
 #[cfg(test)]
 pub use pointer::{probe_args, step_args, STEPS as POINTER_STEPS};

@@ -14,7 +14,9 @@ use std::time::Duration;
 pub const FIELD_APP: &str = "osascript";
 
 /// JXA: a titled window with one secure text field, shown without activating, pumping its own events until the done file
-/// appears (or the time is up); then it prints the field's value and exits.
+/// appears (or the time is up); then it prints the field's value and exits. The field is the window's first responder and the
+/// window the app's key window, as a real app's password field has the caret: that is not activation (the app stays behind
+/// the front one and gets no keys from the person), but without it the app has no focused element for `type_secret` to aim at.
 pub const FIELD_SCRIPT: &str = r#"ObjC.import('Cocoa');
 function run(argv) {
   const token = argv[0], secs = Number(argv[1] || 90), done = argv[2];
@@ -27,6 +29,8 @@ function run(argv) {
   field.placeholderString = $('scratch secure field (deskhand selftest)');
   win.contentView.addSubview(field);
   win.orderFrontRegardless;
+  win.makeFirstResponder(field);
+  win.makeKeyWindow;
   const fm = $.NSFileManager.defaultManager;
   const end = Date.now() + secs * 1000;
   while (Date.now() < end && !fm.fileExistsAtPath($(done))) {

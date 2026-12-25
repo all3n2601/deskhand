@@ -200,6 +200,10 @@ impl Services for LiveServices {
     fn app_running(&mut self, app: &str) -> bool {
         Command::new("pgrep").args(["-x", app]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
     }
+    #[cfg(target_os = "macos")]
+    fn on_this_space(&mut self, app: &str, title_has: &str) -> Option<bool> { deskhand_platform_macos::window_on_this_space(app, title_has) }
+    #[cfg(not(target_os = "macos"))]
+    fn on_this_space(&mut self, _app: &str, _title_has: &str) -> Option<bool> { None }
     fn interactive(&self) -> bool { std::io::stdin().is_terminal() }
     fn ask(&mut self, question: &str) -> bool {
         print!("{question}");
