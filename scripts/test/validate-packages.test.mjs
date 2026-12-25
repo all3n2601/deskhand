@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { validate } from "../lib/json-schema.mjs";
 import { rubyAvailable } from "../gen-package-manifests.mjs";
-import { pinnedSchemaProblems, wingetSchemaProblems, wingetDir, expectedPackFiles, FIXTURE_CHECKSUMS, SCHEMA_DIR, localizeFormula, localizeInstaller, realArtifact } from "../validate-packages.mjs";
+import { pinnedSchemaProblems, wingetSchemaProblems, wingetDir, expectedPackFiles, FIXTURE_CHECKSUMS, SCHEMA_DIR, localizeFormula, localizeInstaller, realArtifact, isHashRefusal, WINGET_HASH_MISMATCH, WINGET_NO_PACKAGE_FOUND } from "../validate-packages.mjs";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
@@ -216,4 +216,13 @@ test("the install steps run only when named (a missing tool is a loud SKIP) and 
   }
   const all = cli(["--all", "--skip-missing"], env);
   assert.doesNotMatch(all.stdout, /== (brew|winget)-install/);
+});
+
+test("the winget hash refusal is judged by winget's own code or message, nothing else", () => {
+  assert.equal(WINGET_HASH_MISMATCH, 2316632081); // the exit code CI saw with "Installer hash does not match"
+  assert.equal(isHashRefusal(WINGET_HASH_MISMATCH, ""), true);
+  assert.equal(isHashRefusal(1, "Installer hash does not match; this cannot be overridden when running as admin"), true);
+  assert.equal(isHashRefusal(0, "Installer hash does not match"), false);
+  assert.equal(isHashRefusal(WINGET_NO_PACKAGE_FOUND, "No installed package found matching input criteria."), false);
+  assert.equal(isHashRefusal(1, "Download failed"), false);
 });

@@ -33,9 +33,11 @@
 //   winget-install  OPT-IN, needs winget.exe, administrator rights and a REAL build: --checksums must hold the Windows
 //           zip made by scripts/release-unsigned.sh beside its .sha256. Serves that folder on 127.0.0.1, points the
 //           manifest's InstallerUrl at it, enables winget's LocalManifestFiles setting (disabled again at the end if this
-//           enabled it), runs `winget install --manifest`, the installed `deskhand recipe list`, `winget uninstall`; then a
-//           copy with a wrong InstallerSha256 must be refused. Installs a package for the current user (removed at the end);
-//           refuses to run if one with the same id is installed. Meant for CI.
+//           enabled it), runs `winget install --manifest`, the installed `deskhand recipe list`, `winget list`, then
+//           `winget uninstall --manifest` (or by name; if winget finds nothing, the portable package is removed BY HAND
+//           with a warning saying so); then a copy with a wrong InstallerSha256 must be refused for the hash (winget's
+//           code 0x8A150011). Installs a package for the current user (removed at the end); refuses to run if one with
+//           the same id is installed. Meant for CI.
 //
 // `--only brew` or `--only winget` on a machine without the tool FAILS (exit 1), so a CI job cannot go green by
 // checking nothing; `--skip-missing` turns that into a loud SKIP for a developer machine. Exit 0 when every selected
@@ -459,6 +461,31 @@ function wingetSetting(name) {
   try { return JSON.parse(r.stdout).adminSettings?.[name]; } catch { return undefined; }
 }
 
+// winget's result codes (winget-cli's AppInstallerErrors.h) that this step judges by.
+export const WINGET_HASH_MISMATCH = 0x8a150011; // APPINSTALLER_CLI_ERROR_INSTALLER_HASH_MISMATCH
+export const WINGET_NO_PACKAGE_FOUND = 0x8a150014; // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
+
+/** Whether a `winget install` result is the installer-hash refusal (by its exit code or its message). */
+export function isHashRefusal(status, output) {
+  return status === WINGET_HASH_MISMATCH || (status !== 0 && /installer hash does not match/i.test(output));
+}
+
+/**
+ * Where winget keeps a portable package for the current user (winget-cli's portable installer): the command alias in
+ * Links, the extracted files under Packages\<id>_<source>, and an uninstall entry under HKCU named <id>_<source>.
+ */
+function portableLayout(id) {
+  const base = join(process.env.LOCALAPPDATA ?? "", "Microsoft", "WinGet");
+  const pkgRoot = join(base, "Packages");
+  const pkgDirs = existsSync(pkgRoot) ? readdirSync(pkgRoot).filter((n) => n.startsWith(`${id}_`)).map((n) => join(pkgRoot, n)) : [];
+  const arp = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+  const q = run("reg", ["query", arp, "/f", id, "/k"]);
+  const arpKeys = q.status === 0 ? q.stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.toUpperCase().startsWith("HKEY_CURRENT_USER\\") && l.includes(id)) : [];
+  return { link: join(base, "Links", "deskhand.exe"), pkgDirs, arpKeys };
+}
+
+const portableLeft = (l) => existsSync(l.link) || l.pkgDirs.length > 0 || l.arpKeys.length > 0;
+
 function stepWingetInstall(ctx) {
   const lines = [];
   if (!has("winget")) return { status: "missing", lines: ["`winget` is not on PATH"] };
@@ -478,16 +505,38 @@ function stepWingetInstall(ctx) {
   lines.push(`manifest generated from the build's .sha256; InstallerUrl points at ${base} (this script serves the build folder there)`);
 
   const id = DEFAULT_WINGET_ID;
-  if (run("winget", ["list", "--id", id, "--exact", "--disable-interactivity", "--accept-source-agreements"]).status === 0) {
-    return { status: "fail", lines: [...lines, `a package with the id ${id} is already installed here: not touching it`] };
+  const before = portableLayout(id);
+  if (portableLeft(before)) {
+    const found = [...(existsSync(before.link) ? [before.link] : []), ...before.pkgDirs, ...before.arpKeys];
+    return { status: "fail", lines: [...lines, `a portable ${id} is already installed here (${found.join(", ")}): not touching it`] };
   }
   const server = spawn(process.execPath, ["-e", SERVE, ctx.checksums, String(port)], { stdio: "ignore" });
   const wasEnabled = wingetSetting("LocalManifestFiles") === true;
   let status = "pass";
-  const step = (args) => {
+  const flags = ["--accept-source-agreements", "--disable-interactivity"];
+  // GitHub reads a workflow command only at the start of a line, so warnings go straight to stdout as well.
+  const warn = (msg) => { console.log(`::warning title=winget-install::${msg}`); lines.push(`WARNING: ${msg}`); };
+  const step = (args, show = 0) => {
     const r = run("winget", args, { timeout: 900_000 });
-    lines.push(`$ winget ${args.join(" ")}  ->  exit ${r.status}`);
+    lines.push(`$ winget ${args.join(" ")}  ->  exit ${r.status}${r.status > 0x7fffffff ? ` (0x${r.status.toString(16)})` : ""}`);
+    if (show) lines.push(tail(`${r.stdout}${r.stderr}`.split(/\r?\n/).filter((l) => !/^\s*[-\\|/]?\s*$/.test(l)).join("\n"), show));
     return r;
+  };
+  // Removes the package: through winget first (by the manifest it came from, then by name), and only if winget
+  // finds nothing, by hand from the portable layout above. Returns how it was removed, or null if something stayed.
+  const removeInstalled = (why) => {
+    if (!portableLeft(portableLayout(id))) return "nothing to remove";
+    for (const args of [["uninstall", "--manifest", dir, ...flags], ["uninstall", "--name", "deskhand", "--exact", ...flags], ["uninstall", "deskhand", ...flags]]) {
+      const r = step(args, 4);
+      if (r.status === 0 && !portableLeft(portableLayout(id))) return `winget ${args.slice(0, 3).join(" ")}`;
+    }
+    const l = portableLayout(id);
+    warn(`winget could not uninstall the package it installed from a local manifest (${why}); removing it BY HAND from the portable layout`);
+    if (existsSync(l.link)) rmSync(l.link, { force: true });
+    for (const d of l.pkgDirs) rmSync(d, { recursive: true, force: true });
+    for (const k of l.arpKeys) run("reg", ["delete", k, "/f"]);
+    lines.push(`removed by hand: ${[l.link, ...l.pkgDirs, ...l.arpKeys].join(", ")}`);
+    return portableLeft(portableLayout(id)) ? null : "by hand (NOT through winget)";
   };
   try {
     let up = false;
@@ -501,37 +550,38 @@ function stepWingetInstall(ctx) {
       const en = step(["settings", "--enable", "LocalManifestFiles"]);
       if (en.status !== 0) return { status: "fail", lines: [...lines, "enabling LocalManifestFiles failed (it needs administrator rights):", tail(`${en.stdout}${en.stderr}`)] };
     }
-    const common = ["--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"];
-    const inst = step(["install", "--manifest", dir, ...common]);
-    lines.push(tail(`${inst.stdout}${inst.stderr}`, 20));
+    const inst = step(["install", "--manifest", dir, "--accept-package-agreements", ...flags], 8);
     if (inst.status !== 0) return { status: "fail", lines };
-    const link = join(process.env.LOCALAPPDATA ?? "", "Microsoft", "WinGet", "Links", "deskhand.exe");
-    const linked = existsSync(link);
-    lines.push(`${linked ? "ok  " : "FAIL"} the portable command alias ${link} exists`);
-    if (!linked) status = "fail";
-    const rl = run(link, ["recipe", "list"]);
+    const after = portableLayout(id);
+    lines.push(`installed as: alias ${after.link} (${existsSync(after.link) ? "present" : "MISSING"}); files ${after.pkgDirs.join(", ") || "MISSING"}; uninstall entry ${after.arpKeys.join(", ") || "none found"}`);
+    if (!existsSync(after.link)) status = "fail";
+    const rl = run(after.link, ["recipe", "list"]);
     const rlOk = rl.status === 0 && rl.stdout.includes("calculator-compute");
-    lines.push(`$ ${link} recipe list  ->  exit ${rl.status}${rlOk ? ", lists calculator-compute" : ""}`);
+    lines.push(`$ ${after.link} recipe list  ->  exit ${rl.status}${rlOk ? ", lists calculator-compute" : ""}`);
     if (!rlOk) { status = "fail"; lines.push(tail(`${rl.stdout}${rl.stderr}${rl.error ? rl.error.message : ""}`)); }
-    const ls = step(["list", "--id", id, "--exact", ...common.slice(1)]);
-    if (ls.status !== 0) { status = "fail"; lines.push(tail(`${ls.stdout}${ls.stderr}`)); }
-    const un = step(["uninstall", "--id", id, "--exact", ...common.slice(1)]);
-    if (un.status !== 0) { status = "fail"; lines.push(tail(`${un.stdout}${un.stderr}`)); }
-    const gone = !existsSync(link);
-    lines.push(`${gone ? "ok  " : "FAIL"} the command alias is gone after the uninstall`);
-    if (!gone) status = "fail";
 
-    // Mutation check: the same manifest with a wrong InstallerSha256 must be refused.
+    // How winget lists it: the unfiltered list (deskhand's lines only), then by name. A package installed from a local
+    // manifest has no source to correlate with, so `--id <PackageIdentifier>` does not find it (exit 0x8a150014 on CI).
+    const all = run("winget", ["list", ...flags], { timeout: 300_000 });
+    lines.push(`$ winget list  ->  exit ${all.status}; deskhand's lines:`, ...`${all.stdout}`.split(/\r?\n/).filter((l) => /deskhand/i.test(l)).map((l) => `    ${l.trim()}`));
+    const byName = step(["list", "--name", "deskhand", ...flags], 4);
+    if (byName.status !== 0) warn(`winget list --name deskhand did not find the package it installed (exit ${byName.status})`);
+
+    const how = removeInstalled("after the install check");
+    lines.push(`${how ? "ok  " : "FAIL"} uninstalled: ${how ?? "something was left behind"}`);
+    if (!how) status = "fail";
+
+    // Mutation check: the same manifest with a wrong InstallerSha256 must be refused for the hash, judged by winget's
+    // own result code or message, on a machine where nothing is installed.
     writeFileSync(instFile, instText.replace(/InstallerSha256: [0-9A-Fa-f]{64}/, `InstallerSha256: ${WRONG_SHA.toUpperCase()}`));
-    const bad = step(["install", "--manifest", dir, ...common]);
-    const badOut = `${bad.stdout}${bad.stderr}`;
-    const refused = bad.status !== 0 && !existsSync(link);
-    lines.push(`mutation check, wrong InstallerSha256  ->  ${refused ? "refused" : "NOT refused: FAIL"}`, tail(badOut, 6));
-    if (!refused) status = "fail";
+    const bad = step(["install", "--manifest", dir, "--accept-package-agreements", ...flags], 3);
+    const refused = isHashRefusal(bad.status, `${bad.stdout}${bad.stderr}`);
+    const leftover = portableLeft(portableLayout(id));
+    lines.push(`mutation check, wrong InstallerSha256  ->  ${refused ? "refused for the hash" : "NOT refused for the hash: FAIL"}${leftover ? "; but something got installed: FAIL" : ""}`);
+    if (!refused || leftover) status = "fail";
   } finally {
-    if (run("winget", ["list", "--id", id, "--exact", "--disable-interactivity", "--accept-source-agreements"]).status === 0) {
-      run("winget", ["uninstall", "--id", id, "--exact", "--disable-interactivity", "--accept-source-agreements"], { timeout: 300_000 });
-    }
+    const how = removeInstalled("cleanup");
+    if (how && how !== "nothing to remove") lines.push(`cleanup: removed ${how}`);
     if (!wasEnabled) run("winget", ["settings", "--disable", "LocalManifestFiles"]);
     server.kill();
     lines.push(`stopped the file server${wasEnabled ? "" : "; LocalManifestFiles disabled again"}`);
