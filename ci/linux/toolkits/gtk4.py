@@ -13,6 +13,7 @@ from gi.repository import Gio, GLib, GObject, Gtk  # noqa: E402
 NAME = os.environ.get("DH_FIXTURE_NAME", "deskhand-fixture")
 GLib.set_prgname(NAME)
 GLib.set_application_name(NAME)
+print(f"gtk-version: {Gtk.get_major_version()}.{Gtk.get_minor_version()}.{Gtk.get_micro_version()}", file=sys.stderr, flush=True)
 
 LIST_ROWS = int(os.environ.get("LIST_ROWS", "300"))
 TABLE_ROWS = int(os.environ.get("TABLE_ROWS", "200"))

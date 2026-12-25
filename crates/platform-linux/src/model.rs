@@ -516,7 +516,7 @@ impl<B: A11y> AtspiPlatform<B> {
             "check box" | "radio button" | "toggle button" | "check menu item" | "radio menu item" => {
                 Some(has_state(&states, STATE_CHECKED).to_string())
             }
-            _ => readable_text(&*self.a11y, el, &role_name, role, ifaces, Some(&self.calls)),
+            _ => readable_text(&*self.a11y, el, &node.title, &role_name, role, ifaces, Some(&self.calls)),
         };
         if depth >= MAX_DEPTH {
             node.collapsed = match cache.and_then(|c| c.child_count_if_trusted(el)) {
@@ -771,15 +771,23 @@ fn is_masked(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| matches!(c, '\u{2022}' | '\u{25cf}' | '\u{2219}' | '\u{00b7}' | '\u{2217}' | '*'))
 }
 
+/// A text field whose label names a secret (a password, passcode, PIN, one-time code: `deskhand_core::name_looks_secret`)
+/// holds one whatever its role and its text say: no value, no writes, no text in its events. GTK 4.18 (Debian trixie, the
+/// `linux-atspi-toolkits` job) gives a `Gtk.Entry` with its visibility off the role `text`, and its `Text` interface returns
+/// the secret itself, not bullets (GTK 4.14 and 4.22 return bullets), so the label is the only sign left. A hidden entry
+/// with no such label (unlabelled, or in a language the list does not have) is not caught on such a GTK. A field with no
+/// name at all is not treated as secret: that would blank every unlabelled entry of every app.
+fn labelled_secret(name: &str) -> bool { deskhand_core::name_looks_secret(name) }
+
 fn visible(role_name: &str, states: &[u32]) -> bool {
     states.is_empty() || role_name == "application" || has_state(states, STATE_SHOWING)
 }
 
 /// The text of an element the tree would show the text of: a text field or area that implements
 /// `Text`, and never a password. One rule for the tree and for events.
-fn readable_text<B: A11y>(a11y: &B, el: &El, role_name: &str, role: &str, ifaces: &[String], calls: Option<&deskhand_core::CallCounter>) -> Option<String> {
+fn readable_text<B: A11y>(a11y: &B, el: &El, name: &str, role_name: &str, role: &str, ifaces: &[String], calls: Option<&deskhand_core::CallCounter>) -> Option<String> {
     let texty = matches!(role, "AXTextField" | "AXTextArea") && ifaces.iter().any(|i| i == "Text");
-    if !texty || role_name == "password text" {
+    if !texty || role_name == "password text" || labelled_secret(name) {
         return None;
     }
     if let Some(c) = calls { c.inc(); }
@@ -887,14 +895,15 @@ fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent, ids: &mut 
     if let Some(id) = ids.id_of(a11y, root, &raw.source) {
         e = e.with_id(id);
     }
-    if let Some(name) = a11y.name(&raw.source).filter(|n| !n.is_empty()) {
-        e = e.with_title(name);
+    let name = a11y.name(&raw.source).unwrap_or_default();
+    if !name.is_empty() {
+        e = e.with_title(name.clone());
     }
     // a password field is an `AXTextField` here, like any entry, and often not labelled "password": say so (R7.9)
     let mut secure = role_name == "password text";
     if kind == EventKind::ValueChanged {
         let ifaces = a11y.interfaces(&raw.source);
-        if let Some(text) = readable_text(a11y, &raw.source, &role_name, role, &ifaces, None) {
+        if let Some(text) = readable_text(a11y, &raw.source, &name, &role_name, role, &ifaces, None) {
             e = e.with_value(snippet(&text, 200));
         } else if !secure && role == "AXTextField" && ifaces.iter().any(|i| i == "Text") {
             // an entry that shows only bullets is a password field whatever its role name says
@@ -1005,7 +1014,7 @@ impl<B: A11y + 'static> Platform for AtspiPlatform<B> {
                 let ifaces = self.a11y.interfaces(&el);
                 let states = self.a11y.states(&el);
                 let editable = ifaces.iter().any(|i| i == "EditableText") && ifaces.iter().any(|i| i == "Text") && has_state(&states, STATE_EDITABLE);
-                if !editable || self.a11y.role_name(&el).as_deref() == Some("password text") {
+                if !editable || self.a11y.role_name(&el).as_deref() == Some("password text") || labelled_secret(&self.a11y.name(&el).unwrap_or_default()) {
                     return Err(ErrorCode::Unsupported); // passwords are for the human, not the model
                 }
                 let before = self.a11y.text(&el).unwrap_or_default();
@@ -2262,6 +2271,46 @@ mod tests {
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!((got[0].title.as_deref(), got[0].secure, got[0].value.as_deref()), (Some("Name"), false, Some("Ada")));
         assert_eq!((got[1].title.as_deref(), got[1].role.as_deref(), got[1].secure, got[1].value.as_deref()), (Some("PIN"), Some("AXTextField"), true, None));
+    }
+
+    /// GTK 4.18 (CI, Debian trixie): a `Gtk.Entry` with its visibility off is plain `text` and its `Text` returns the
+    /// secret itself. Its label is the only sign: it is neither read nor written, here or in an event.
+    #[test]
+    fn a_field_labelled_password_that_reads_as_plain_text_is_still_a_password() {
+        let field = |name: &str, text: &str| Item {
+            states: bits(&[STATE_SHOWING, STATE_EDITABLE]),
+            ifaces: vec!["Text".into(), "EditableText".into()],
+            text: Some(text.into()),
+            ..at(item(name, "text", &[]), 0, 0, 100, 20)
+        };
+        let items = vec![
+            Item { name: "Login".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Win", "frame", &[2, 3, 4, 5]), 0, 0, 300, 200),
+            field("Name", "Ada"),
+            field("Password", "hunter2"),
+            field("Account passcode", "1234"),
+            field("PIN", "0000"),
+        ];
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let t = p.tree("Login").unwrap();
+        assert_eq!(t.find("AXTextField", Some("Name")).unwrap().value.as_deref(), Some("Ada"));
+        assert_eq!(t.find("AXTextField", Some("Password")).unwrap().value, None, "the secret is not read");
+        assert_eq!(t.find("AXTextField", Some("Account passcode")).unwrap().value, None);
+        assert_eq!(t.find("AXTextField", Some("PIN")).unwrap().value, None);
+        assert!(!format!("{t:?}").contains("hunter2"));
+        let append = |id: &str| p.act("Login", &Action::AppendText(ElementId(id.into()), "x".into()));
+        assert_eq!(append("0.1").unwrap_err(), ErrorCode::Unsupported, "no typing into it");
+        assert_eq!(append("0.2").unwrap_err(), ErrorCode::Unsupported);
+        assert_eq!(p.a11y.item(&("bus".into(), "/3".into())).unwrap().text.as_deref(), Some("hunter2"), "unchanged");
+        assert!(append("0.0").unwrap().verified, "an ordinary field still takes text");
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = Arc::clone(&got);
+        let _sub = p.subscribe("Login", Arc::new(move |e| g.lock().unwrap().push(e))).unwrap();
+        p.a11y.fire("object:text-changed:insert", 0, 3); // the password field
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].value, None, "an edit of it is reported without its text");
+        assert!(!format!("{got:?}").contains("hunter2"));
     }
 
     /// GTK3 after a scroll: the viewport loses SHOWING and its position while the rows inside it are in view.

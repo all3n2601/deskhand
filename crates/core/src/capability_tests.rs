@@ -267,7 +267,7 @@ fn the_policy_file_cannot_be_opened_or_chosen_by_the_agent() {
     // through another spelling of the same file too
     let other = format!("{}/./policy.json", dir.display());
     assert_eq!(e.capability(&Capability::OpenResource { resource: other, app: Some("App".into()), activate: false }).err(), Some(ErrorCode::PolicyBlocked));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let link = dir.join("innocent.txt");
         std::fs::hard_link(&f, &link).unwrap();
@@ -318,6 +318,20 @@ fn deskhands_own_files_cannot_be_opened_chosen_or_uploaded_by_the_agent() {
             assert_eq!(e.capability(&req).err(), Some(ErrorCode::PolicyBlocked), "{tool} {f} (missing)");
             let d = e.take_detail().unwrap_or_default();
             assert!(d.starts_with(tool) && d.contains(what), "{tool} {f}: {d}");
+        }
+    }
+    // a hard link made outside the recording folder to a recording in it, and one to the secrets file, on every platform with hard
+    // links (#181 caught neither the first anywhere nor the second on Windows)
+    #[cfg(any(unix, windows))]
+    {
+        std::fs::hard_link(dir.join("rec/s1.jsonl"), dir.join("trace-copy.txt")).unwrap();
+        std::fs::hard_link(dir.join("vault.json"), dir.join("vault-copy.txt")).unwrap();
+        for (f, what) in [("trace-copy.txt", "recording folder"), ("vault-copy.txt", "secrets file")] {
+            for (tool, req) in [("open_resource", open(p(f))), ("file_picker_choose", pick(p(f))), ("browser_upload_file", upload(p(f)))] {
+                assert_eq!(e.capability(&req).err(), Some(ErrorCode::PolicyBlocked), "{tool} {f} (a hard link)");
+                let d = e.take_detail().unwrap_or_default();
+                assert!(d.starts_with(tool) && d.contains(what), "{tool} {f}: {d}");
+            }
         }
     }
     // an ordinary file is not refused by this check (whatever the fake does with it after)
