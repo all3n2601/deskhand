@@ -899,13 +899,18 @@ fn translate<B: A11y>(a11y: &B, root: &El, app: &str, raw: &RawEvent, ids: &mut 
     if !name.is_empty() {
         e = e.with_title(name.clone());
     }
+    // a password field is an `AXTextField` here, like any entry, and often not labelled "password": say so (R7.9)
+    let mut secure = role_name == "password text";
     if kind == EventKind::ValueChanged {
         let ifaces = a11y.interfaces(&raw.source);
         if let Some(text) = readable_text(a11y, &raw.source, &name, &role_name, role, &ifaces, None) {
             e = e.with_value(snippet(&text, 200));
+        } else if !secure && role == "AXTextField" && ifaces.iter().any(|i| i == "Text") {
+            // an entry that shows only bullets is a password field whatever its role name says
+            secure = a11y.text(&raw.source).is_some_and(|t| is_masked(&t));
         }
     }
-    Some(e)
+    Some(e.with_secure(secure))
 }
 
 impl<B: A11y + 'static> AtspiPlatform<B> {
@@ -1975,6 +1980,7 @@ mod tests {
         let got = got.lock().unwrap();
         let kinds: Vec<_> = got.iter().map(|e| e.kind).collect();
         assert_eq!(kinds, [EventKind::ValueChanged, EventKind::FocusChanged, EventKind::TitleChanged, EventKind::WindowCreated]);
+        assert!(got.iter().all(|e| !e.secure), "no password field here: {got:?}");
         let tree = p.tree("Gedit").unwrap();
         let body = tree.find("AXTextArea", Some("Body")).unwrap();
         assert_eq!((got[0].id.as_deref(), got[0].value.as_deref()), (Some(body.id.as_str()), Some("héllo")));
@@ -1997,6 +2003,7 @@ mod tests {
         assert_eq!(got[0].kind, EventKind::ValueChanged);
         assert_eq!(got[0].value, None);
         assert!(!format!("{got:?}").contains("s3cret"));
+        assert!(got[0].secure, "the event says it came from a password field, so a recorder can leave it out (R7.9)");
     }
 
     // ---- R5.5 (F24): an element that raised an event is found by checking where it was last, not by searching the tree again
@@ -2234,6 +2241,36 @@ mod tests {
         assert_eq!(append("0.1").unwrap_err(), ErrorCode::Unsupported, "no typing into it");
         assert_eq!(p.a11y.item(&("bus".into(), "/3".into())).unwrap().text.as_deref(), Some("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"), "unchanged");
         assert!(append("0.0").unwrap().verified, "an ordinary field still takes text");
+    }
+
+    /// R7.9: an event from an entry that reads as bullets says `secure`, though its role is `AXTextField` and its name
+    /// says nothing of a password; `deskhand record` leaves it out on that word alone.
+    #[test]
+    fn an_edit_in_a_bullets_only_entry_is_reported_as_secure_without_its_text() {
+        let field = |name: &str, text: &str| Item {
+            states: bits(&[STATE_SHOWING, STATE_EDITABLE]),
+            ifaces: vec!["Text".into(), "EditableText".into()],
+            text: Some(text.into()),
+            ..at(item(name, "text", &[]), 0, 0, 100, 20)
+        };
+        let items = vec![
+            Item { name: "Login".into(), role: "application".into(), children: vec![1], ..Default::default() },
+            at(item("Win", "frame", &[2, 3]), 0, 0, 300, 200),
+            field("Name", "Ada"),
+            field("PIN", "\u{2022}\u{2022}\u{2022}\u{2022}"),
+        ];
+        let p = AtspiPlatform::new(Mock::new(items, vec![0]));
+        let (_sub, got) = {
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let g = Arc::clone(&got);
+            (p.subscribe("Login", Arc::new(move |e| g.lock().unwrap().push(e))).unwrap(), got)
+        };
+        p.a11y.fire("object:text-changed:insert", 1, 2);
+        p.a11y.fire("object:text-changed:insert", 1, 3);
+        let got = got.lock().unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!((got[0].title.as_deref(), got[0].secure, got[0].value.as_deref()), (Some("Name"), false, Some("Ada")));
+        assert_eq!((got[1].title.as_deref(), got[1].role.as_deref(), got[1].secure, got[1].value.as_deref()), (Some("PIN"), Some("AXTextField"), true, None));
     }
 
     /// GTK 4.18 (CI, Debian trixie): a `Gtk.Entry` with its visibility off is plain `text` and its `Text` returns the

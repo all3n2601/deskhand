@@ -1435,6 +1435,8 @@ extern "C" fn on_notification(
                 // the same rule as the tree: a password's value is never reported
                 ev.value = value_text(&f.role, f.subrole.as_deref(), f.value).map(|v| snippet(&v, 80));
             }
+            // a secure field says `AXTextField` with an `AXSecureTextField` subrole: the role alone does not tell (R7.9)
+            ev.secure = is_secure(&f.role, f.subrole.as_deref());
             ev.role = Some(f.role);
         }
         (ctx.sink)(ev);
