@@ -86,3 +86,28 @@ Payloads follow the OpenTelemetry OTLP/JSON specification (`Content-Type: applic
 - `deskhand.tool` is mapped exhaustively from static enum variants (`click`, `append_text`, `type_text`, `type_secret`, `clipboard_write`, `read_tree`, `browser_navigate`, etc.).
 - `deskhand.outcome` is `"ok"` or a static `ErrorCode` string (`policy_blocked`, `not_found`, `unavailable`, etc.).
 - App names, window/element titles, typed text, secret names or values, clipboard text, URLs, and file paths never appear in `metrics`, `deskhand top`, or OTLP payloads.
+
+---
+
+## Checked against a real collector
+
+CI's `observability-live` job (`.github/workflows/ci.yml`, script `ci/linux-otel-top.sh`) runs the pieces above against
+real things instead of a test listener:
+
+- **A real desktop daemon**: `deskhand daemon` with the AT-SPI backend (not `--fake`) on a virtual X display, driving a
+  real GTK3 app (`ci/linux/fixture.py`): one tree read and one verified `append` into a text field.
+- **`deskhand top` against it**: `--once` (the last action is `append_text` with `outcome=ok`, a session is counted, no
+  control codes, no app name or typed text), `--once --json` (counts and `actions_per_minute`), and `--interval 1`
+  piped for four seconds (at least three frames, no control codes).
+- **A real OpenTelemetry Collector**: the `otel/opentelemetry-collector-contrib` image pinned by digest, configured by
+  `ci/otel-collector.yaml` (OTLP/HTTP receiver on loopback, file exporter). The daemon exports with
+  `--otel-endpoint http://127.0.0.1:4318 --otel-interval 1`. `ci/otel-collector-check.py` reads what the collector's
+  file exporter wrote, which is what its receiver parsed, re-encoded. It checks: `service.name`, a cumulative
+  monotonic `deskhand.actions` of at least 1, the `deskhand.sessions.active` gauge, and a `deskhand.action.latency`
+  point for `append_text`/`ok` whose buckets fit its bounds and sum to its count. It also checks that the app name
+  and the typed text appear nowhere in what the collector received. The daemon must log no
+  `otel exporter warning` (it warns when the collector answers anything but 2xx).
+
+Not covered: a collector reached over a network (the exporter only speaks plain HTTP; TLS goes through a local
+collector, above), a long-running daemon, a real person's desktop, and the macOS and Windows backends. `top` against a
+real macOS daemon ran once in the live check kit (`docs/manual-tests.md`).

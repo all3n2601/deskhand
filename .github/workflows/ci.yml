@@ -117,6 +117,47 @@ jobs:
       - name: Drive the GTK fixture through the deskhand CLI
         run: dbus-run-session -- xvfb-run -a sh ci/linux-atspi-test.sh
 
+  # R7.8 against real things (docs/observability.md#checked-against-a-real-collector): the real daemon (AT-SPI backend,
+  # a real GTK app on a virtual display) watched with `deskhand top` and exporting to a real OpenTelemetry Collector
+  # (the contrib image, pinned by digest), whose file exporter writes back what it parsed. ci/linux-otel-top.sh checks
+  # top's table, JSON and piped refresh, the collector's counters, gauge and per-action histogram, and that neither top
+  # nor the collector ever sees the app name or the typed text. The collector listens on loopback only.
+  observability-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the accessibility stack and a GTK3 test app runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends at-spi2-core dbus-x11 xvfb x11-utils openbox python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libatk-adaptor
+      - run: cargo build -p deskhand-cli --locked
+      - name: Start an OpenTelemetry Collector (OTLP/HTTP on 127.0.0.1:4318, file exporter)
+        run: |
+          mkdir -p "$RUNNER_TEMP/otel" && chmod 0777 "$RUNNER_TEMP/otel"
+          docker run -d --name otelcol -p 127.0.0.1:4318:4318 \
+            -v "$PWD/ci/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro" -v "$RUNNER_TEMP/otel:/out" \
+            otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
+          for _ in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:4318/v1/metrics || true)
+            [ "$code" = 200 ] && break
+            sleep 1
+          done
+          docker logs otelcol 2>&1 | tail -20
+          [ "$code" = 200 ] || { echo "::error::the collector never answered on 127.0.0.1:4318 (last status $code)"; exit 1; }
+      - name: Watch the real daemon with deskhand top and export to the collector
+        env:
+          OTEL_OUT: ${{ runner.temp }}/otel/metrics.jsonl
+        run: dbus-run-session -- xvfb-run -a sh ci/linux-otel-top.sh
+      - name: Collector log
+        if: ${{ always() }}
+        run: docker logs otelcol 2>&1 | tail -60; docker rm -f otelcol >/dev/null 2>&1 || true
+
   # The sandbox image (docs/sandbox.md): built from this checkout, then smoke-tested inside itself, run the way the
   # docs say to run it (no network, read-only root, no capabilities, not root). The image is only built here: it
   # is not pushed to any registry and no job logs in to one.
