@@ -108,7 +108,7 @@ fn parameterise(text: &str, params: &[(String, String)], hits: &mut [usize]) -> 
 
 /// Whether a read is only part of the app (a dialog scoped it, or nodes were cut): a role seen once in it may not be
 /// the only one there when the recipe runs. Closed menus are folded in every read and do not count.
-fn partial(n: &Node) -> bool {
+pub(crate) fn partial(n: &Node) -> bool {
     let menu = matches!(n.role.as_str(), "AXMenuBar" | "AXMenu" | "AXMenuItem" | "AXMenuBarItem" | "AXMenuBarItem ");
     if !menu && (n.collapsed > 0 || n.note.is_some()) {
         return true;
