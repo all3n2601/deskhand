@@ -113,13 +113,14 @@ fn real_of(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Whether `real` is another name (a hard link) for a file somewhere under the folder `dir`. Only a file with more than one name, on
+/// Whether `real` is another name (a hard link) for a file somewhere under the folder `dir`. Only a regular file with more than one name, on
 /// the folder's volume, is looked for (a hard link cannot leave its volume), so an ordinary file costs one look at itself. The folder
 /// is read without following its symbolic links, at most `max` entries: past that the answer is yes, failing closed (a file with
 /// several names on that volume is refused rather than let through unchecked).
 fn linked_into(real: &Path, dir: &Path, max: usize) -> bool {
     let Some(me) = file_id(real) else { return false };
-    if me.links < 2 { return false; }
+    // a folder's link count is its subfolders (Unix), not other names: folders cannot be hard-linked
+    if !me.file || me.links < 2 { return false; }
     let Some(folder) = file_id(dir) else { return false }; // no folder (yet): nothing in it to be linked to
     if folder.volume != me.volume { return false; }
     let mut todo = vec![dir.to_path_buf()];
@@ -148,6 +149,8 @@ struct FileId {
     volume: u64,
     index: u128,
     links: u64,
+    /// A regular file (not a folder or a device).
+    file: bool,
 }
 
 impl FileId {
@@ -159,7 +162,7 @@ impl FileId {
 fn file_id(p: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(p).ok()?;
-    Some(FileId { volume: m.dev(), index: u128::from(m.ino()), links: m.nlink() })
+    Some(FileId { volume: m.dev(), index: u128::from(m.ino()), links: m.nlink(), file: m.is_file() })
 }
 
 /// Windows: the file is opened for no access at all (only its attributes are read; folders too, with backup semantics, as the
@@ -171,7 +174,7 @@ fn file_id(p: &Path) -> Option<FileId> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
     };
     let f = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).ok()?;
     let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
@@ -181,10 +184,11 @@ fn file_id(p: &Path) -> Option<FileId> {
     let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandleEx(h, FileIdInfo, (&mut id as *mut FILE_ID_INFO).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32) } != 0;
     let links = u64::from(info.nNumberOfLinks);
+    let file = info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE) == 0;
     Some(if ok {
-        FileId { volume: id.VolumeSerialNumber, index: u128::from_le_bytes(id.FileId.Identifier), links }
+        FileId { volume: id.VolumeSerialNumber, index: u128::from_le_bytes(id.FileId.Identifier), links, file }
     } else {
-        FileId { volume: u64::from(info.dwVolumeSerialNumber), index: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow), links }
+        FileId { volume: u64::from(info.dwVolumeSerialNumber), index: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow), links, file }
     })
 }
 
@@ -307,6 +311,10 @@ mod tests {
         assert!(linked_into(&d.join("two.txt"), &rec, 3), "past the cap: refused (mutation check: answer false past the cap and this fails)");
         assert!(!linked_into(&d.join("one.txt"), &rec, 0), "one name: not searched, so the cap does not refuse it");
         assert!(!linked_into(&d.join("two.txt"), &d.join("no-such-folder"), 0), "no folder: nothing in it");
+        // a folder's link count is its subfolders on Unix: never searched for, so a large recording folder does not refuse every folder
+        // (mutation check: drop the `file` test in `linked_into` and this fails on Unix)
+        std::fs::create_dir_all(d.join("a-folder/sub")).unwrap();
+        assert!(!linked_into(&d.join("a-folder"), &rec, 0), "a folder is not a hard link");
         let _ = std::fs::remove_dir_all(&d);
     }
 
