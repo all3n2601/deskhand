@@ -142,9 +142,10 @@ jobs:
             -e DESKHAND_SMOKE_HARDENED=1 \
             deskhand-sandbox:ci smoke
 
-  # The same checks against more real toolkits (R2.10): GTK3, GTK4 and Qt 5 and 6 each show a long list and a
+  # The same checks against more real toolkits (R2.10): GTK3, GTK4, Qt 6 and Electron each show a long list and a
   # table (rows folded off-screen, bounds, clipping to the scroll area), a dialog, a text field and buttons over
-  # AT-SPI. One build, one install, then one step per toolkit; every step runs even if an earlier one failed.
+  # AT-SPI; GTK4 and Qt 6 again at newer versions in a Debian trixie container; then real applications. One build,
+  # one install, then one step per toolkit; every step runs even if an earlier one failed.
   linux-atspi-toolkits:
     runs-on: ubuntu-latest
     steps:
@@ -176,6 +177,26 @@ jobs:
         run: |
           npm install --prefix ci/linux/toolkits/electron --no-save --no-audit --no-fund electron@33
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh electron
+      # Newer toolkits than Ubuntu 24.04 ships (GTK 4.18, Qt 6.8 from Debian trixie), in a container on this runner, same
+      # fixtures, driver and benchmark (ci/linux/trixie-toolkits.sh); the image is built once by the first step.
+      - name: GTK4 (Debian trixie, GTK 4.18)
+        if: ${{ !cancelled() }}
+        run: sh ci/linux/trixie-toolkits.sh gtk4
+      - name: Qt6 (Debian trixie, Qt 6.8)
+        if: ${{ !cancelled() }}
+        run: sh ci/linux/trixie-toolkits.sh qt6
+      # Qt 5 on another image than the Ubuntu one it failed on: a probe, not a gate, until it is seen to register
+      - name: Qt5 probe (Debian trixie, Qt 5.15; not a gate)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: sh ci/linux/trixie-toolkits.sh qt5
+      # Real applications, not fixtures (ci/linux/real_apps_check.py): GNOME Calculator (GTK4, libadwaita), a GTK3 file
+      # chooser on /usr/bin (yad) and the GTK3 widget factory, started and killed under Xvfb.
+      - name: Real applications (GNOME Calculator, a GTK3 file chooser, GTK3 widget factory)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y --no-install-recommends gnome-calculator yad gtk-3-examples
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-real-apps.sh
       - name: Publish cache benchmark summary (Linux)
         if: ${{ !cancelled() }}
         run: |

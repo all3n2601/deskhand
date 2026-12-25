@@ -28,6 +28,8 @@ import time
 DH = os.environ.get("DH", "./target/debug/deskhand")
 APP = os.environ.get("FIXTURE_APP", "deskhand-fixture")
 LABEL = sys.argv[1] if len(sys.argv) > 1 else "toolkit"
+# set by ci/linux/trixie-toolkits.sh: the same toolkit on another image (newer versions); the checks are the toolkit's
+VARIANT = os.environ.get("TOOLKIT_VARIANT") or ""
 LIST_ROWS = 300
 TABLE_ROWS = 200
 
@@ -307,7 +309,7 @@ def scoping():
         check("R2.2: and the read does not claim a dialog scoped it", not any("dialog open" in n for n in notes), f"notes: {notes}")
         return
     if LABEL not in SCOPES_A_MODAL_DIALOG:
-        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: its dialog is reported MODAL false over AT-SPI (Qt 6), so it cannot be told from a non-modal one; the dump above shows what this run did")
+        skip("R2.2: the compact read narrows to the dialog", f"{LABEL}: its dialog is reported MODAL false over AT-SPI (Qt), so it cannot be told from a non-modal one; the dump above shows what this run did")
         return
     check("R2.2: the compact read says a dialog is open", any("dialog open" in n for n in notes), f"notes: {notes}")
     check("R2.2: the compact read lists the dialog's OK button", find(compact, role="AXButton", title="OK"))
@@ -325,6 +327,8 @@ def scoping():
 
 def main():
     t0 = time.time()
+    if VARIANT:
+        info(f"[{LABEL}] variant {VARIANT}: the {LABEL} checks on another image (versions in the fixture's first log lines)")
     # a toolkit may still be laying out when it first shows up on the bus: wait for the last widget created
     wait_for(lambda: (lambda t: t and find(t, role="AXTextField", title="Password"))(read_tree()[0]), 15)
     compact, secs, cm = read_tree(with_metrics=True)
