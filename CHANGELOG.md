@@ -10,8 +10,6 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ### After the seventh re-score (#191)
 - **Real toolkits: GTK 4.18, Qt 6.8 and real applications in CI; a GTK 4.18 password leak closed** (R2.10). The `linux-atspi-toolkits` job also runs the GTK4 and Qt 6 fixtures in a Debian trixie container (`ci/linux/trixie-toolkits.sh`) and reads three real applications under Xvfb (`ci/linux/real_apps_check.py`: GNOME Calculator, a GTK3 file chooser, the GTK3 widget factory), cached read equal to uncached on each. GTK 4.18 hands over a hidden `Gtk.Entry`'s secret as plain `text`: the Linux model now withholds the value of, and refuses writes to, a text field whose label names a secret (`deskhand_core::name_looks_secret`, the browser form reader's words). Qt 5.15 still never registers (trixie too). CI only, never a person's desktop.
-
-### After the seventh re-score (#191)
 - **Cached reads timed on WPF and WinUI; the 100-row Windows guard fits a real desktop** (R5.3). The `windows-uia-toolkits` job times cached against uncached reads of the WPF and WinUI fixtures at 100 to 5,000 rows (`bench/cache_bench.py`, artifact `cache-bench-windows-toolkits`): WPF 1.37x to 1.64x faster with 23 calls (uncached 206), WinUI 1.66x to 1.67x with 21 (uncached 180), flat at every size; gated at 1.15x, 40 calls and 1.2x call growth. The WinForms guard asks 1.35x below 300 rows (a real Windows 11 desktop measured 1.48x to 1.63x there, #185) and 1.6x from 300. CI-hosted runner only.
 
 ### Merged 24 and 25 December 2026 after #186: #188, #189, #190, counted by the seventh re-score
