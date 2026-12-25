@@ -6,6 +6,7 @@ No version has been tagged yet: every crate is still `0.0.1` and the wire protoc
 
 ## [Unreleased]
 
+- **CI: the Linux toolkit checks run side by side** (CI only, no product change). The `linux-atspi-toolkits` job is a matrix of seven legs (GTK3, GTK4, Qt 6, Electron, GTK4 and Qt 6 on Debian trixie, real applications) instead of one job running them in sequence; it was the slowest job of the workflow (7 to 16 minutes). Only the GTK3 leg saves the Rust cache on `main`. The benchmark artifact is now `cache-bench-linux-<toolkit>` per leg.
 - **The MCP registry entry is checked with the registry's own validators, and an entry the registry would refuse is fixed** (R8.3). `scripts/validate-mcp-registry.mjs` builds `packaging/mcp-registry/validate.go` inside a pinned checkout of `modelcontextprotocol/registry` (v1.8.42) and runs its submission, write-preflight and package checks on `npm/server.json`, with the anonymous publish-time lookups under `--online` and five broken copies that must be refused under `--mutations`; CI job `mcp-registry`. It found that the OCI package's `registryBaseUrl` makes the registry refuse the entry (removed), and that the npm name `deskhand` is published by another maintainer, so the npm package's ownership check cannot pass until the owner picks a name they control (not changed here). Nothing published, nothing sent to the registry.
 
 ### After the seventh re-score (#191)
