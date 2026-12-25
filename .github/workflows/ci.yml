@@ -205,53 +205,62 @@ jobs:
 
   # The same checks against more real toolkits (R2.10): GTK3, GTK4, Qt 6 and Electron each show a long list and a
   # table (rows folded off-screen, bounds, clipping to the scroll area), a dialog, a text field and buttons over
-  # AT-SPI; GTK4 and Qt 6 again at other versions in a Debian trixie container; then real applications. One build,
-  # one install, then one step per toolkit; every step runs even if an earlier one failed.
+  # AT-SPI; GTK4 and Qt 6 again at other versions in a Debian trixie container; then real applications. One matrix
+  # leg per toolkit, so the toolkits run side by side instead of one after another (the job used to run them in
+  # sequence, about 100 s each, and was the slowest of the whole workflow). Each leg builds deskhand-cli on its own
+  # (a cached build, under 30 s) and installs the same packages; legs do not stop each other (fail-fast off).
   linux-atspi-toolkits:
+    name: linux-atspi-toolkits (${{ matrix.toolkit }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolkit: [gtk3, gtk4, qt6, electron, trixie-gtk4, trixie-qt6, real-apps]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      # Every leg builds the same thing, so they share one cache entry (the job id is in the key, the matrix value is
+      # not) and only one leg saves it: the others would each tar and upload the same 190 MB and lose the race.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.toolkit == 'gtk3' }}
       - name: Install the accessibility stack and the GTK3, GTK4 and Qt6 runtimes
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends at-spi2-core dbus-x11 xvfb x11-utils openbox python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0 gir1.2-atspi-2.0 libatk-adaptor python3-pyqt6 libxcb-cursor0
       - run: cargo build -p deskhand-cli --locked
       - name: GTK3
-        if: ${{ !cancelled() }}
+        if: matrix.toolkit == 'gtk3'
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk3
       - name: GTK4
-        if: ${{ !cancelled() }}
+        if: matrix.toolkit == 'gtk4'
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk4
       # Qt 5 (PyQt5 from apt) was tried and is not here: its accessibility bridge never registers with the registry in
       # this session ("Not connected to D-Bus server"), so there is nothing to read; the same on Debian trixie (Qt 5.15.15,
       # `sh ci/linux/trixie-toolkits.sh qt5`); see docs/conformance.md.
       - name: Qt6 (PyQt6)
-        if: ${{ !cancelled() }}
+        if: matrix.toolkit == 'qt6'
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh qt6
       # Electron: the real thing (npm's electron, a few seconds to fetch), a one-window app with the same page.
       - name: Electron
-        if: ${{ !cancelled() }}
+        if: matrix.toolkit == 'electron'
         run: |
           npm install --prefix ci/linux/toolkits/electron --no-save --no-audit --no-fund electron@33
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh electron
       # The same fixtures, driver and benchmark on other toolkit versions than the runner's (ubuntu-latest is Ubuntu 26.04:
       # GTK 4.22, Qt 6.10): GTK 4.18 and Qt 6.8 from Debian trixie, in a container on this runner (ci/linux/trixie-toolkits.sh;
-      # the image is built once, by the first of these steps). Qt 5.15 was tried there too and still never registers.
+      # each leg builds the image for itself). Qt 5.15 was tried there too and still never registers.
       - name: GTK4 (Debian trixie, GTK 4.18)
-        if: ${{ !cancelled() }}
+        if: matrix.toolkit == 'trixie-gtk4'
         run: sh ci/linux/trixie-toolkits.sh gtk4
       - name: Qt6 (Debian trixie, Qt 6.8)
-        if: ${{ !cancelled() }}
+        if: matrix.toolkit == 'trixie-qt6'
         run: sh ci/linux/trixie-toolkits.sh qt6
       # Real applications, not fixtures (ci/linux/real_apps_check.py): GNOME Calculator (GTK4, libadwaita), a GTK3 file
       # chooser on /usr/bin (yad) and the GTK3 widget factory, started and killed under Xvfb.
       - name: Real applications (GNOME Calculator, a GTK3 file chooser, GTK3 widget factory)
-        if: ${{ !cancelled() }}
+        if: matrix.toolkit == 'real-apps'
         run: |
           sudo apt-get install -y --no-install-recommends gnome-calculator yad gtk-3-examples
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-real-apps.sh
@@ -264,9 +273,10 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
         with:
-          name: cache-bench-linux
+          name: cache-bench-linux-${{ matrix.toolkit }}
           path: artifacts/cache-bench-*
-          if-no-files-found: warn
+          # the real-applications leg runs no benchmark
+          if-no-files-found: ${{ matrix.toolkit == 'real-apps' && 'ignore' || 'warn' }}
           retention-days: 14
 
   # The real UI Automation backend, against a real WinForms window.
