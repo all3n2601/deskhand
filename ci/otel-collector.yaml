@@ -1,0 +1,17 @@
+# A real OpenTelemetry Collector for the observability-live CI job (R7.8, ci/linux-otel-top.sh): OTLP/HTTP in, its
+# own file exporter out (what it parsed, re-encoded as OTLP JSON lines), and the debug exporter in its log.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  file:
+    path: /out/metrics.jsonl
+  debug:
+    verbosity: basic
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [file, debug]
