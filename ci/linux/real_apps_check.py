@@ -40,7 +40,7 @@ APPS = {
         "toolkit": "gtk3",
     },
     "gtk3-widget-factory": {"cmd": ["gtk3-widget-factory"], "bus": r"gtk3-widget-factory", "toolkit": "gtk3"},
-    # informational only (`probe`): what a GTK3 file list of about 8,800 cells reads as
+    # informational only (`probe`): what a GTK3 file list of about 8,800 cells reads as, and how long it takes
     "yad-big-folder": {
         "cmd": ["yad", "--file", f"--filename={BIG_DIR}/", "--title=files", "--width=640", "--height=520"],
         "bus": r"yad",
@@ -288,9 +288,9 @@ def file_chooser(_compact, _full):
 
 
 def big_folder_probe(_compact, _full):
-    """Informational, never a FAIL: the same chooser on a folder of BIG_FILES files (about 4 cells a file). On /usr/bin
-    (2,168 files) the table read as its 4 headers and nothing else, with no count. This records what the toolkit says and
-    what deskhand reads, and how long it takes."""
+    """Informational, never a FAIL: the same chooser on a folder of BIG_FILES empty files (4 cells a file, about 8,800).
+    Records what the toolkit says, what deskhand reads and how long it takes (in CI: 18 files read, the rest counted, 5.5 s).
+    It was added when /usr/bin read as headers only; this showed size is not why (docs/conformance.md)."""
     files = {f"file-{i:04d}.txt" for i in range(BIG_FILES)}
     time.sleep(5)
     t0 = time.time()
