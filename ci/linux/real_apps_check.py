@@ -10,9 +10,9 @@ Each app is started here, read, checked and killed; nothing else is touched. Wha
     tree (R5.3: the cache must never change what is read), unless two cached reads already differ (the app changed itself);
   * where the toolkit offers screen positions: every window and every button read has bounds, and nothing read lies
     outside its window; where it does not (GTK4), no bounds are offered at all.
-And per app, what that app is for: the calculator computes 7 + 8 through `press`; a GTK3 file chooser on /usr/bin reads
-the rows in view of a list of about two thousand files and counts the rest; the GTK3 widget factory, whose stack pages
-not shown are left out of the compact read.
+And per app, what that app is for: the calculator computes 7 + 8 through `press`; a GTK3 file chooser on a folder of
+600 files reads the rows in view and counts the rest; the GTK3 widget factory switches to its second page and the read
+follows.
 
 Prints `ok`, `FAIL`, `skip` and `info` lines like ci/linux/toolkit_check.py; exits 1 on any FAIL.
 """
@@ -25,12 +25,15 @@ import tempfile
 import time
 
 DH = os.environ.get("DH", "./target/debug/deskhand")
+# the folder the file chooser opens: made here, so its size and names are known (FILES files, file-0000.txt ...)
+CHOOSER_DIR = os.path.join(tempfile.gettempdir(), "dh-chooser")
+FILES = 600
 
 # key -> how to start it, its name on the bus (a regex over what `deskhand doctor` lists) and its toolkit
 APPS = {
     "gnome-calculator": {"cmd": ["gnome-calculator"], "bus": r"gnome-calculator|[Cc]alculator", "toolkit": "gtk4"},
     "yad-file-chooser": {
-        "cmd": ["yad", "--file", "--filename=/usr/bin/", "--title=files", "--width=640", "--height=520"],
+        "cmd": ["yad", "--file", f"--filename={CHOOSER_DIR}/", "--title=files", "--width=640", "--height=520"],
         "bus": r"yad",
         "toolkit": "gtk3",
     },
@@ -204,22 +207,56 @@ def calculator(compact, _full):
         print("=== compact tree after =\n" + "\n".join(dh("tree", APP)[1].splitlines()[:80]), flush=True)
 
 
+def atspi_table(title):
+    """What the toolkit itself says about a table (informational): its child count and its Table row count."""
+    try:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+    except Exception as e:  # noqa: BLE001
+        return f"no python Atspi: {e}"
+    desktop = Atspi.get_desktop(0)
+
+    def go(o, depth):
+        if o is None or depth > 20:
+            return None
+        if o.get_role_name() == "table" and o.get_name() == title:
+            return o
+        for i in range(min(o.get_child_count(), 50)):
+            r = go(o.get_child_at_index(i), depth + 1)
+            if r:
+                return r
+        return None
+
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if app is not None and app.get_name() == APP:
+            t = go(app, 0)
+            if t is None:
+                return "no table found"
+            tbl = t.get_table_iface()
+            return f"children={t.get_child_count()} table_rows={tbl.get_n_rows() if tbl else 'n/a'} table_columns={tbl.get_n_columns() if tbl else 'n/a'}"
+    return "app not found"
+
+
 def file_chooser(_compact, _full):
-    files = set(os.listdir("/usr/bin"))
-    info(f"/usr/bin has {len(files)} entries")
-    # the chooser loads the folder after it shows: wait for a file far down the sorted list in the full read
-    late = sorted(f for f in files if f.startswith("z"))[-1:] or ["yes"]
-    full = wait_for(lambda: (lambda t: t if t and find(t, title=late[0]) else None)(read_tree(full=True)[0]), 20)
-    if not check(f"the full read has the file {late[0]!r}, far down the list", full):
+    files = {f"file-{i:04d}.txt" for i in range(FILES)}
+    last = f"file-{FILES - 1:04d}.txt"
+    # the chooser loads the folder after it shows: wait for the last file in the full read
+    full = wait_for(lambda: (lambda t: t if t and find(t, title=last) else None)(read_tree(full=True)[0]), 20)
+    if not check(f"the full read has the last file {last!r}, far down the list", full):
+        info(f"the toolkit's own view of the table 'Files': {atspi_table('Files')}")
         return
     compact, _ = read_tree()
     rows = [(n, ps) for n, ps in walk(compact) if n.get("title") in files and any(p.get("role") == "AXTable" for p in ps)]
     names = [n.get("title") for n, _ in rows]
     info(f"compact read: {len(rows)} file cells, first {names[:4]}")
     check("the rows in view of the file list are read", 1 <= len(rows) <= 80, f"{len(rows)} file cells read")
-    check(f"the file {late[0]!r}, scrolled out, is not read", late[0] not in names)
+    check("the first file is read", "file-0000.txt" in names, f"{names[:6]}")
+    check(f"the last file {last!r}, scrolled out, is not read", last not in names)
     hidden = max([p.get("collapsed", 0) for _, ps in rows[:1] for p in ps] + [0])
-    check("the rows left out are counted (+N hidden)", hidden >= len(files) // 2, f"largest count above the rows: {hidden} of {len(files)} files")
+    check("the rows left out are counted (+N hidden)", hidden >= FILES // 2, f"largest count above the rows: {hidden} of {FILES} files")
     check("and the read says only the visible rows were read", any("only visible rows were read" in (n.get("note") or "") for n, _ in walk(compact)))
     scrolls = [p for _, ps in rows[:1] for p in ps if p.get("role") == "AXScrollArea" and area(p.get("bounds"))]
     if scrolls:
@@ -230,9 +267,27 @@ def file_chooser(_compact, _full):
         skip("file rows inside the scroll area", "no scroll area with bounds above the rows")
 
 
-def widget_factory(compact, full):
-    nc, nf = sum(1 for _ in walk(compact)), sum(1 for _ in walk(full))
-    check("the stack pages not shown are left out of the compact read (fewer nodes than the full read)", nc < nf, f"{nc} vs {nf}")
+def widget_factory(compact, _full):
+    # GTK3 lists only the shown page of a stack (the full read has no more), so the check is that switching pages
+    # changes what is read, and the read still holds where it should
+    def titles(t):
+        return {n.get("title") for n, _ in walk(t) if n.get("title")} if t else set()
+
+    before = titles(compact)
+    page2 = [n for n, _ in find(compact, role="AXRadioButton", title="Page 2")]
+    if not check("a page switch 'Page 2' is found", page2):
+        return
+    rc, out, err = dh("press", APP, page2[0]["id"])
+    check("pressing 'Page 2' is accepted", rc == 0, out + err)
+    after = wait_for(lambda: (lambda t: t if t and titles(t) != before else None)(read_tree()[0]), 10)
+    if not check("the read changes to the second page", after):
+        return
+    sel = [n.get("value") for n, _ in find(after, role="AXRadioButton", title="Page 2")]
+    check("and 'Page 2' reads as selected", sel == ["true"], f"{sel}")
+    info(f"titles only on page 2: {sorted(titles(after) - before)[:12]}; gone: {sorted(before - titles(after))[:12]}")
+    full2, _ = read_tree(full=True)
+    info(f"page 1's own titles still in the full read: {len((before - titles(after)) & titles(full2)) if full2 else '?'}")
+    check("the compact read of page 2 lists no more than the full read", full2 and sum(1 for _ in walk(after)) <= sum(1 for _ in walk(full2)))
 
 
 SPECIFIC = {"gnome-calculator": calculator, "yad-file-chooser": file_chooser, "gtk3-widget-factory": widget_factory}
@@ -241,6 +296,10 @@ SPECIFIC = {"gnome-calculator": calculator, "yad-file-chooser": file_chooser, "g
 def run(key):
     global APP, LABEL
     LABEL = key
+    if key == "yad-file-chooser":
+        os.makedirs(CHOOSER_DIR, exist_ok=True)
+        for i in range(FILES):
+            open(os.path.join(CHOOSER_DIR, f"file-{i:04d}.txt"), "w").close()
     spec = APPS[key]
     log = tempfile.NamedTemporaryFile(prefix=f"real-app-{key}-", suffix=".log", delete=False)
     env = os.environ.copy()

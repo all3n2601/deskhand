@@ -1,6 +1,7 @@
 #!/bin/sh
-# R2.10: the toolkit matrix on newer toolkits than Ubuntu 24.04 ships (GTK 4.18, Qt 6.8 and Qt 5.15.15 from Debian
-# trixie), in a container on the CI runner, never on a person's desktop. Same fixtures, same driver, same benchmark as
+# R2.10: the toolkit matrix on other toolkit versions than the CI runner's (ubuntu-latest, Ubuntu 26.04 in December 2026:
+# GTK 4.22, Qt 6.10): GTK 4.18, Qt 6.8 and Qt 5.15.15 from Debian trixie, in a container on the runner, never on a person's
+# desktop. Qt 5 never registers there either (the window never maps), so CI runs gtk4 and qt6 only. Same fixtures, same driver, same benchmark as
 # ci/linux-atspi-toolkits.sh, which runs inside the container under its own Xvfb, D-Bus session and AT-SPI bus.
 # The deskhand binary is the one the job built on the runner (Ubuntu 24.04, glibc 2.39; trixie has 2.41).
 # Usage, from the repository root after `cargo build -p deskhand-cli`:  sh ci/linux/trixie-toolkits.sh gtk3|gtk4|qt6|qt5
