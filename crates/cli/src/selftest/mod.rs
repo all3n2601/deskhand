@@ -33,6 +33,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The scratch app every native check works in.
 pub const APP: &str = "TextEdit";
+/// Why a check that needs two TextEdit windows, or its Open panel, is skipped when TextEdit's windows are on another Space.
+pub const OFF_SPACE: &str = "TextEdit's windows are on another Space than the app in front (a full-screen terminal puts them there): \
+    accessibility then lists at most the window TextEdit brought forward last, so a second window or the Open panel cannot be seen. \
+    Run the kit with the terminal in a regular window on the desktop (docs/live-checks.md)";
 /// Apps a terminal sitting usually has in front. `--expect-front` replaces the list.
 pub const TERMINALS: [&str; 16] = [
     "Terminal", "iTerm2", "iTerm", "WezTerm", "Ghostty", "Alacritty", "kitty", "Warp", "Hyper", "Tabby", "Rio",
@@ -265,11 +269,37 @@ impl<'a> Ctx<'a> {
     }
     /// A read of the scratch app.
     pub fn read(&mut self) -> String { self.tool("read_tree", json!({"app": APP})).text }
-    /// The text area of the scratch document, from a fresh read.
+    /// The text area of the scratch document, from a fresh read (after `ensure_doc`, so a check that came after one that opened
+    /// another window still finds it).
     pub fn doc_area(&mut self) -> Option<Line> {
         let token = self.scratch.map(|s| s.token.clone())?;
+        self.ensure_doc();
         let t = self.read();
         desk::in_window(&desk::lines(&t), &token, "TextArea").cloned()
+    }
+    /// Make sure `list_windows` lists the scratch document's window; if it does not, open the document again (in the background,
+    /// as setup did: TextEdit brings its window forward, it opens no second copy) and wait for it. Needed when TextEdit's windows
+    /// are on another Space than the front app's (behind a full-screen terminal): accessibility then lists at most the window
+    /// TextEdit brought forward last, so a window another check opened, or closing it, hides the document from every read.
+    /// Whether it is listed now.
+    pub fn ensure_doc(&mut self) -> bool {
+        let Some(s) = self.scratch else { return false };
+        let title = s.doc_title();
+        let listed = |ctx: &mut Self| desk::windows(&ctx.tool("list_windows", json!({"app": APP})).text).iter().any(|w| w.title.contains(&title));
+        if listed(self) { return true; }
+        self.tool("open_resource", json!({"resource": s.doc.to_string_lossy(), "app": APP}));
+        for _ in 0..10 {
+            if listed(self) { return true; }
+            self.svc.sleep(Duration::from_millis(500));
+        }
+        false
+    }
+    /// Whether the scratch document's window is on another Space than the one in front (the window server says so; `false` when
+    /// it cannot tell). Behind a full-screen app, accessibility lists at most one TextEdit window, and panels and second windows
+    /// are not seen: the checks that need them say so and skip.
+    pub fn off_space(&mut self) -> bool {
+        let Some(s) = self.scratch else { return false };
+        self.svc.on_this_space(APP, &s.doc_title()) == Some(false)
     }
     /// The scratch document's text, from a fresh read.
     pub fn doc_text(&mut self) -> Option<String> { self.doc_area().and_then(|l| l.value) }

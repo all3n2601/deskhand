@@ -17,7 +17,10 @@ and runs `target/debug/deskhand selftest --results deskhand-selftest-results --r
 
 ## Before you start
 
-- macOS, a regular (not full-screen) desktop, your terminal in front.
+- macOS, a regular (not full-screen) desktop, your terminal in front. **Not full-screen** matters: behind a full-screen app,
+  TextEdit's windows open on another Space, where accessibility lists at most the window TextEdit brought forward last (none
+  once that one closes). The checks that need a second window or the Open panel then skip and say why (see *When something is
+  off*), and the rest re-find the scratch document by opening it again in the background.
 - **Quit TextEdit.** The kit will not share TextEdit with your own documents; it refuses to start while TextEdit runs.
 - Accessibility and Screen Recording for the app that runs the kit (your terminal: a child process is judged by the app that
   started it). `target/debug/deskhand doctor` says what is missing.
@@ -73,13 +76,13 @@ and runs `target/debug/deskhand selftest --results deskhand-selftest-results --r
 
 | Check | Roadmap row | What happens | Needs you |
 |---|---|---|---|
-| `r2.5-r2.6-screen` | R2.5, R2.6 | `screenshot`, `zoom` and `ocr` of the scratch window; OCR must read the seeded line `QUICK BROWN FOX` | no |
+| `r2.5-r2.6-screen` | R2.5, R2.6 | `screenshot`, `zoom` and `ocr` of the scratch window; OCR must read the seeded line `QUICK BROWN FOX`. The daemon's first Vision request loads the models (25 s or more) and outlasts one call (`timeout` after 10 s, the load goes on): an `ocr` that answers `timeout` is asked again, up to 4 times 5 s apart; any other error is the answer | no |
 | `r3.8-undo` | R3.8 | append a marker to the document, `undo`, the marker is gone and the rest stays | no |
 | `r3.4-rollback` | R3.4 | `run_steps` with `rollback`: an append, then a press of an element that is not there; step 1 must run, the batch must stop at step 2, the answer must say `rolled back: step 1 append_text`, and the append must be gone | no |
-| `r4.5-type-secret` | R4.5 | the kit's own secure field (a small `osascript` window, shown without activating); `type_secret` of the throwaway secret; the field's value is compared with it (the value itself is never written to evidence); no answer, read or audit line may hold it; an unbound name is refused | no |
-| `r1.6-menus` | R1.6 | `menu_list` of the menu bar and File, then `menu_action` File > New in the background (a second, empty window) | no |
-| `r7.6-window-leases` | R7.6 | two sessions each lease one TextEdit window with `manage_window` op `lease` (the agent's path, by `list_windows` id); the second's lease of the first's window is refused `locked`; `list_windows` names both holders; each session reads before it acts, so its element ids are its own, inside the leased window; the holder's edit lands and the other's is refused `no_lease`; both `release`; `deskhand leases list` kept as evidence | no |
-| `r3.10-file-picker` | R3.10 | File > Open… in TextEdit, `file_picker_state`, `file_picker_choose` of the scratch folder's `pick-me-<token>.txt`; TextEdit opens it. Skipped (not failed) if the panel needs TextEdit in front | no |
+| `r4.5-type-secret` | R4.5 | the kit's own secure field (a small `osascript` window, shown without activating; the field is its window's first responder and the window the app's key window, as a real password field has the caret, which does not bring it forward); `type_secret` of the throwaway secret; the field's value is compared with it (the value itself is never written to evidence); no answer, read or audit line may hold it; an unbound name is refused | no |
+| `r1.6-menus` | R1.6 | `menu_list` of the menu bar and File, then `menu_action` File > New in the background. `menu_action` cannot read back what a choice did (it says `NOT verified`), so the check does: a window that was not listed before must be listed after (told apart by title). It then closes that empty window and makes sure the scratch document is listed again, so no later check depends on it | no |
+| `r7.6-window-leases` | R7.6 | opens its own second window (File > New, closed at the end); skipped when TextEdit's windows are on another Space (only one of them is listed there); two sessions each lease one TextEdit window with `manage_window` op `lease` (the agent's path, by `list_windows` id); the second's lease of the first's window is refused `locked`; `list_windows` names both holders; each session reads before it acts, so its element ids are its own, inside the leased window; the holder's edit lands and the other's is refused `no_lease`; both `release`; `deskhand leases list` kept as evidence | no |
+| `r3.10-file-picker` | R3.10 | File > Open… in TextEdit, `file_picker_state`, `file_picker_choose` of the scratch folder's `pick-me-<token>.txt`; TextEdit opens it. Skipped (not failed) if the panel needs TextEdit in front: `file_picker_state` says `foreground_required`, or `file_picker_choose` does (the panel does not show the file and has no path field open, and Go to Folder takes the keyboard), or no panel is seen while TextEdit's windows are on another Space. A missing panel on the Space in front is a failure | no |
 | `r7.9-record` | R7.9 | `deskhand record --app TextEdit` through the private daemon while the check edits the document; the draft must exist, name TextEdit, hold none of the typed text, and pass `deskhand recipe validate` | no |
 | `r7.2-replay` | R7.2 | a session's edit is recorded by the daemon (`--record`); `deskhand replay --dry-run`, then a live replay through the daemon appends it a second time | no |
 | `r7.8-top` | R7.8 | `deskhand top --once --json` against the private daemon (sessions, actions, rate). Your own daemon is not read unless you pass `--include-real-daemon` (then one frame, read-only, kept as evidence; it does not decide the verdict) | no |
@@ -136,6 +139,11 @@ row a check covers is refused (exit 2), not taken as "nothing to run".
 - *setup failed*: `logs/daemon-main.log` and `setup.json` say why (Accessibility missing is the usual one). Every native check is
   then skipped with that reason.
 - *screen check fails with Screen Recording*: grant it to your terminal and run `--only R2.5`.
+- *`r7.6-window-leases` or `r3.10-file-picker` skipped: TextEdit's windows are on another Space*: your terminal is full-screen, so
+  TextEdit opened behind it on the desktop Space, where accessibility lists at most one of its windows. The kit asks the window
+  server (`CGWindowListCopyWindowInfo`: the scratch window is known but not on screen) and accessibility (TextEdit not hidden, the
+  window not listed as minimized) before it says so; when it cannot tell (no Screen Recording, a hidden app, a minimized window), a
+  missing window or panel is a failure instead. Take the terminal out of full screen and run `--only R7.6,R3.10`.
 - *a foreground step fails with "the front was not handed back"*: that is a finding for R1.3; the sitting stopped there on purpose.
 - *TextEdit did not quit at the end*: it had unsaved scratch changes; quit it and choose Don't Save (the files are gone anyway).
 - *your own daemon ignores everything after the sitting*: the Escape check stopped it too; `deskhand resume --daemon`.

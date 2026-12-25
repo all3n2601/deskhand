@@ -737,3 +737,59 @@ The helper now reads `activationPolicy` back after setting it; if it is not back
 Not measured: why only the daemon-spawned helper was activated (the parent process and process group differ from a hand run); a release build; another macOS version.
 
 Follow-ups: `crates/cli/src/selftest/checks/secret.rs` (the kit's own secure-field osascript app) also sets Accessory and was not measured for a front steal.
+
+## Live pass on macOS, 24 December 2026
+
+The live check kit, pass 1 only: `DESKHAND_NO_BUILD=1 DESKHAND_RESULTS=<scratch dir> scripts/live-check.sh --no-foreground --skip R1.2,R4.3`,
+on the owner's Mac, with the terminal app (T3 Code) **full-screen** in front. Not run: pass 2 (R1.2, R4.3 need the person at the
+keyboard) and R1.3 (pointer, brings an app forward). Debug build, one macOS version.
+
+| Check | Before (main 98fe5b3) | After (branch `fix/macos-live-pass1`) |
+|---|---|---|
+| `r2.5-r2.6-screen` | FAIL: `ocr` timed out (10 s) | PASS (`ocr` answered on the first try, 238 ms) |
+| `r3.8-undo` | PASS | PASS |
+| `r3.4-rollback` | PASS | PASS |
+| `r4.5-type-secret` | FAIL: `type_secret` not_found, `perform focus` verify_failed | PASS: the field held the secret; no answer, read or audit line held it; unbound name refused |
+| `r1.6-menus` | FAIL: File > New made "Untitled 44" but was "NOT verified" | PASS: read back by `list_windows` (new title), the window closed again, the document listed |
+| `r7.6-window-leases` | FAIL: the scratch window was no longer listed | SKIP: TextEdit's windows on another Space (window server says so) |
+| `r3.10-file-picker` | FAIL: no Open panel found | SKIP: no panel seen, TextEdit's windows on another Space |
+| `r7.9-record` | FAIL (cascade) | PASS |
+| `r7.2-replay` | FAIL (cascade) | PASS |
+| `r7.8-top` | PASS | PASS |
+| browser checks (R6.8, R6.11, R6.10, R4.4/R4.5) | PASS | PASS |
+| `s6-focus-steals` | PASS | PASS (no focus steals; front app unchanged at the start and the end) |
+
+Totals: before 8 pass / 7 fail / 3 skip; after 13 pass / 0 fail / 5 skip (R1.2, R4.3, R1.3 by choice; R7.6, R3.10 for the Space).
+
+What was found:
+
+- **Cascade (R7.6, R7.9, R7.2).** The terminal was full-screen, so TextEdit opened behind it on the desktop Space. There accessibility
+  lists at most the window TextEdit brought forward last: after File > New only "Untitled 44" was listed; after closing it, none; after
+  opening the document again (`open_resource`, background), the document again. AppleScript (`name of every window`) showed both
+  windows all along, and the window server listed both as not on screen. The document was never closed. Fix (kit): R1.6 closes the
+  window it makes, every check opens the document again when it is not listed, R7.6 opens and closes its own second window.
+- **R1.6.** `menu_action` honestly cannot read back a menu choice; the check now does it itself (a window listed after that was not before,
+  told apart by title). The product is unchanged.
+- **R3.10.** With TextEdit on the Space in front (tested by hand while the person was in another app on the desktop Space) File > Open…
+  in the background opened the panel and `file_picker_state` found it; behind a full-screen terminal the panel is not seen. In one
+  sitting the panel was found but `file_picker_choose` answered `foreground_required` (the panel did not show the file and Go to Folder
+  needs the keyboard): that is now a SKIP, as the docs already promised. In that same sitting the front app changed to Discord while
+  `file_picker_choose` ran; that call only reads before it refuses, and the daemon does not have Discord on its allow list, so this was
+  most likely the person switching apps. Not proven either way.
+- **R4.5 (product bug, fixed).** The kit's field window was never key and its field never first responder, so the app had no focused
+  element (`not_found`). With that set by the script (no activation; front unchanged), `type_secret` then "typed" with key events and
+  the field stayed empty: a secure field ignores an `AXSelectedText` write, and key events posted to an app behind the front one do
+  not reach its field. Writing `AXValue` does (measured). `type_secret` on macOS now writes the value of an EMPTY secure field (value
+  reads empty, caret at 0, nothing selected, value settable); key events remain the fallback (`deskhand_core::secret_as_value`).
+- **R2.5.** The product already documents that the first Vision request in a process loads models (about 25 s) and the call gives up at
+  10 s with `timeout`. The kit now asks again while the answer is `timeout` (at most 4 tries, 5 s apart). In the rerun Vision answered
+  on the first try, so **the retry path was exercised only on fakes, not live.**
+
+Still open (manual checks for the owner):
+
+1. Rerun with the terminal **not** full-screen, so R7.6 and R3.10 run for real:
+   `DESKHAND_RESULTS=<dir> scripts/live-check.sh --no-foreground --only R7.6,R3.10`. Expect R7.6 PASS; R3.10 PASS, or SKIP with
+   `foreground_required` from `file_picker_choose` if the panel does not open in the scratch folder.
+2. Pass 2 and the pointer check, with the person at the keyboard: `scripts/live-check.sh --only R1.2,R4.3,R1.3`.
+3. R2.5 from a cold start (after a reboot, so Vision is not warm) to see the `ocr` retry run live: `--only R2.5 --rerun`.
+4. `type_secret` into a real app's password field behind the front app (not only the kit's own field), from a keychain item.

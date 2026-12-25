@@ -273,6 +273,7 @@ mod ax {
         fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> bool;
         fn AXUIElementCopyAttributeValue(el: Ref, attr: Ref, out: *mut Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, val: Ref) -> i32;
+        fn AXUIElementIsAttributeSettable(el: Ref, attr: Ref, settable: *mut u8) -> i32;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
         fn AXUIElementCopyElementAtPosition(app: Ref, x: f32, y: f32, out: *mut Ref) -> i32;
         fn AXObserverCreate(pid: c_int, cb: ObserverCallback, out: *mut Ref) -> i32;
@@ -689,6 +690,16 @@ mod ax {
     }
 
     pub fn run_loop_source(observer: &CFType) -> Ref { unsafe { AXObserverGetRunLoopSource(observer.as_CFTypeRef()) } }
+
+    /// Whether the element says `name` may be written. A write the element does not allow can still answer
+    /// success (a secure field does so for `AXSelectedText`), so this is asked before a write nothing can read back.
+    pub fn settable(el: &CFType, name: &str) -> bool {
+        count_call();
+        let key = CFString::new(name);
+        let mut ok: u8 = 0;
+        // SAFETY: `el` and `key` are live CF objects; the call only writes the Boolean we pass.
+        unsafe { AXUIElementIsAttributeSettable(el.as_CFTypeRef(), key.as_CFTypeRef(), &mut ok) == 0 && ok != 0 }
+    }
 
     pub fn set_string(el: &CFType, name: &str, v: &str) -> bool {
         count_call();
@@ -1272,6 +1283,41 @@ fn one_pid(app: &str, f: Found) -> Option<i32> {
 /// several running instances (then the reason is noted; see `one_pid`). Never the lowest of several apps.
 #[cfg(target_os = "macos")]
 fn pid_of(app: &str) -> Option<i32> { one_pid(app, find_exact(app)) }
+
+/// Whether a window of `app` whose title holds `title_has` is on the Space in front: `Some(false)` only when it is on another
+/// Space, `None` when that cannot be told (see `space_verdict`). Accessibility lists an app's windows on the Space in front;
+/// behind a full-screen app it lists at most the window the app brought forward last.
+#[cfg(target_os = "macos")]
+pub fn window_on_this_space(app: &str, title_has: &str) -> Option<bool> {
+    let pid = pid_of(app)?;
+    let has = |w: &Win| w.layer == 0 && w.title.contains(title_has);
+    let known = cgwin::windows_of_any(pid).iter().any(has);
+    let on_screen = cgwin::windows_of(pid).iter().any(has);
+    let root = ax::app_root(pid);
+    let hidden = root.as_ref().map(|r| ax::bool_attr(r, "AXHidden").unwrap_or(false));
+    // the window as accessibility lists it, if it does: a minimized window is listed, with AXMinimized
+    let minimized = root.as_ref().and_then(|r| {
+        ax::children(r).into_iter()
+            .filter(|w| ax::string_attr(w, "AXRole").as_deref() == Some("AXWindow"))
+            .find(|w| ax::string_attr(w, "AXTitle").is_some_and(|t| t.contains(title_has)))
+            .map(|w| ax::bool_attr(&w, "AXMinimized").unwrap_or(false))
+    });
+    space_verdict(known, on_screen, hidden, minimized)
+}
+
+/// The answer of `window_on_this_space` from what was read. The window server says a window is not on screen when it is on
+/// another Space, but also when it is minimized or its app is hidden: those (and anything unread) answer `None`, never "another
+/// Space", so a check that would skip for the Space fails instead. `hidden`: the app's AXHidden (`None`: not read).
+/// `minimized`: AXMinimized of the window as accessibility lists it (`None`: not listed, which is what another Space looks like).
+pub fn space_verdict(known: bool, on_screen: bool, hidden: Option<bool>, minimized: Option<bool>) -> Option<bool> {
+    if !known { return None; }
+    if on_screen { return Some(true); }
+    match (hidden, minimized) {
+        // not on screen, the app not hidden, and accessibility does not list the window (so not as minimized either)
+        (Some(false), None) => Some(false),
+        _ => None,
+    }
+}
 
 /// Every process the policy must think of for `app`: the one it means, or all that it could mean (a name that fits several
 /// instances is judged as the app they all are, not as nothing).
@@ -2502,6 +2548,8 @@ fn type_secret_at_caret(app: &str, secret: &deskhand_core::Secret) -> Result<Out
         _ => return Err(ErrorCode::Unsupported),
     }
     let mut old = ax::string_attr(&el, "AXValue");
+    // counted here, before any wipe of `old`: every judgement below (read-back, the empty-field write) takes this length,
+    // never `old` itself, which the write path wipes (to empty) as soon as it has used it
     let old_len = old.as_ref().map(|s| s.chars().count());
     let nchars = text.chars().count();
     if let (Some(old_s), Some((at, len))) = (old.as_deref(), ax::selected_range(&el)) {
@@ -2523,6 +2571,15 @@ fn type_secret_at_caret(app: &str, secret: &deskhand_core::Secret) -> Result<Out
                     }
                 }
             }
+        }
+    }
+    // An empty secure field takes the secret as its value: it ignores a write of its selected text (above), and keys
+    // posted to an app behind the front one never reach it, so typing would go out and land nowhere. Nothing reads
+    // a secure field back, so the answer says `not read back` (see `deskhand_core::secret_as_value`).
+    if deskhand_core::secret_as_value(&f.role, f.subrole.as_deref(), old_len, ax::selected_range(&el), ax::settable(&el, "AXValue")) {
+        if let Some(s) = old.as_mut() { deskhand_core::wipe_string(s); }
+        if ax::set_string(&el, "AXValue", text) {
+            return Ok(Outcome::new("not read back", false).with_delivery("ax"));
         }
     }
     if let Some(s) = old.as_mut() { deskhand_core::wipe_string(s); }
@@ -3454,6 +3511,28 @@ impl Platform for MacPlatform {
 mod tests {
     use super::*;
     use deskhand_core::idle_enough;
+
+    #[test]
+    fn only_a_window_that_is_neither_minimized_nor_hidden_is_said_to_be_on_another_space() {
+        // (known to the window server, on screen, app hidden, AXMinimized as listed) -> verdict
+        let cases = [
+            (false, false, Some(false), None, None),
+            (true, true, Some(false), Some(false), Some(true)),
+            (true, true, Some(false), None, Some(true)),
+            (true, false, Some(false), None, Some(false)),
+            // minimized: listed by accessibility as minimized, and not on screen: not "another Space"
+            (true, false, Some(false), Some(true), None),
+            // hidden app: not on screen for that reason
+            (true, false, Some(true), None, None),
+            // not on screen yet listed, not minimized: cannot tell why
+            (true, false, Some(false), Some(false), None),
+            // hidden not read
+            (true, false, None, None, None),
+        ];
+        for (known, on, hidden, min, want) in cases {
+            assert_eq!(space_verdict(known, on, hidden, min), want, "known {known} on {on} hidden {hidden:?} minimized {min:?}");
+        }
+    }
 
     fn units(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
 

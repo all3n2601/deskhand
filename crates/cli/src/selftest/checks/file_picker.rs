@@ -1,6 +1,8 @@
 //! R3.10: TextEdit's Open panel (File > Open…), found with file_picker_state, and a file from the scratch folder chosen with
 //! file_picker_choose (the daemon allows uploads from the scratch folder only). The Finder window on the scratch folder is
-//! read first, as the place the file comes from. A panel left open is cancelled.
+//! read first, as the place the file comes from. A panel left open is cancelled. Skipped when the panel, or choosing a file it
+//! does not already show (Go to Folder takes the keyboard), needs TextEdit in front,
+//! or when TextEdit's windows are on another Space than the app in front (accessibility does not show the panel there).
 use super::{done, Step};
 use crate::selftest::desk::windows;
 use crate::selftest::model::Verdict;
@@ -36,6 +38,9 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
         return Ok(Verdict::skip("the Open panel needs TextEdit in front on this machine (foreground_required)").with("state", state.text));
     }
     let Some(id) = picker_id(&state.text) else {
+        if ctx.off_space() {
+            return Ok(Verdict::skip(format!("no Open panel was seen after File > Open…: {}", crate::selftest::OFF_SPACE)).with("state", state.text));
+        }
         return Ok(Verdict::fail(format!("no Open panel was found after File > Open…: {}", super::screen::first_line(&state.text))).with("state", state.text));
     };
     ctx.svc.on_cleanup(CleanupStep::CloseWindow { app: APP.into(), title_has: format!("pick-me-{token}") });
@@ -43,6 +48,11 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
     if chose.error {
         let again = ctx.tool("file_picker_state", json!({"app": APP}));
         if let Some(id) = picker_id(&again.text) { ctx.tool("file_picker_choose", json!({"app": APP, "picker_id": id, "action": "cancel"})); }
+        if chose.says("foreground_required") {
+            // the panel did not show the file and has no path field open: Go to Folder needs the keyboard, so the panel in front
+            return Ok(Verdict::skip(format!("the panel was found, but choosing a file it does not show needs it in front: {}", super::screen::first_line(&chose.text)))
+                .with("state", state.text).with("choose", chose.text));
+        }
         return Ok(Verdict::fail(format!("file_picker_choose: {}", super::screen::first_line(&chose.text))).with("state", state.text));
     }
     let mut opened = false;
