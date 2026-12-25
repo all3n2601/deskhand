@@ -57,8 +57,10 @@ try {
     $rc = $LASTEXITCODE
 
     # R5.3: cached (CacheRequest) against uncached reads of the virtualizing toolkits at 100 to 5,000 rows. WinForms is timed
-    # by the windows-uia job (its list fixture). WPF and WinUI build only the rows near the view, so a read should cost the
-    # same at every size: the call count must not grow with the rows.
+    # by the windows-uia job (its list fixture). WPF and WinUI build only the rows near the view, so a read costs the same at
+    # every size. Measured on CI (run 51732776239, list only): WPF 23 calls (uncached 206) and 1.37x to 1.64x faster, WinUI
+    # 21 calls (uncached 180) and 1.66x to 1.67x, flat from 100 to 5,000 rows. Gates: at most 40 calls, calls growing at
+    # most 1.2x from 300 to 5,000 rows, and cached at least 1.15x faster (below the lowest measured 1.37x, for runner noise).
     $brc = 0
     if ($Toolkit -ne "winforms") {
         if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
@@ -78,7 +80,11 @@ try {
             --passes $passes `
             --table-rows 0 `
             --settle-s 3 `
-            --report-only `
+            --min-cached-speedup 1.15 `
+            --max-call-growth-ratio 1.2 `
+            --max-calls-300 40 `
+            --max-calls-1000 40 `
+            --max-calls-5000 40 `
             --out "artifacts/cache-bench-$Toolkit.json" `
             --md "artifacts/cache-bench-$Toolkit.md"
         $brc = $LASTEXITCODE
