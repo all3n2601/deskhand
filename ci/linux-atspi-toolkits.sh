@@ -1,9 +1,14 @@
 #!/bin/sh
 # Drives one real toolkit's fixture (ci/linux/toolkits/) through the real `deskhand` CLI over AT-SPI and
 # runs ci/linux/toolkit_check.py on it: the same checks for every toolkit (R2.10, docs/conformance.md).
-# Run inside:  dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk3|gtk4|qt6|electron
+# Run inside:  dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk3|gtk4|qt6|qt5|electron
+# TOOLKIT_VARIANT (optional, e.g. `trixie`) names a second run of a toolkit on another image (ci/linux/trixie-toolkits.sh): it goes
+# into the log and the benchmark's file names; the checks are the toolkit's.
 set -u
-TOOLKIT=${1:?usage: linux-atspi-toolkits.sh gtk3|gtk4|qt6|electron}
+TOOLKIT=${1:?usage: linux-atspi-toolkits.sh gtk3|gtk4|qt6|qt5|electron}
+VARIANT=${TOOLKIT_VARIANT:-}
+TAG=$TOOLKIT${VARIANT:+-$VARIANT}
+export TOOLKIT_VARIANT=$VARIANT
 DH=${DH:-./target/debug/deskhand}
 APP=deskhand-fixture
 export DH
@@ -26,6 +31,8 @@ case "$TOOLKIT" in
   gtk3) SPAWN="python3 ci/linux/toolkits/gtk3.py" ;;
   gtk4) SPAWN="python3 ci/linux/toolkits/gtk4.py" ;;
   qt6)  SPAWN="python3 ci/linux/toolkits/qt.py" ;;
+  # Qt 5 never registered on the bus on Ubuntu 24.04 (docs/conformance.md); kept runnable to try it on other images
+  qt5)  SPAWN="env QT_API=pyqt5 python3 ci/linux/toolkits/qt.py" ;;
   # Electron has no setuid sandbox on a CI runner; the page runs in the renderer sandbox regardless
   electron) SPAWN="ci/linux/toolkits/electron/node_modules/.bin/electron --no-sandbox ci/linux/toolkits/electron" ;;
   *) echo "unknown toolkit $TOOLKIT"; exit 2 ;;
@@ -64,7 +71,7 @@ PY
 fi
 sleep 2  # let the window map and lay out before the first read
 
-echo "=== cache trace probe [$TOOLKIT]"
+echo "=== cache trace probe [$TAG]"
 DESKHAND_CACHE_TRACE=1 $DH tree "$FIXTURE_APP" --metrics >/dev/null || true
 
 python3 -u ci/linux/toolkit_check.py "$TOOLKIT"
@@ -75,7 +82,7 @@ kill $FIX 2>/dev/null || true
 wait $FIX 2>/dev/null || true
 sleep 1
 
-echo "=== cache timing benchmark [$TOOLKIT] (R5.3, R2.11)"
+echo "=== cache timing benchmark [$TAG] (R5.3, R2.11)"
 mkdir -p artifacts
 # None of these toolkits gives a usable bulk cache on the CI image (run 51413736214): GTK3 and Electron (atk-bridge)
 # have no Cache.GetItems, Qt 6 answers the legacy signature, GTK4 answers a partial one. So calls grow with rows on
@@ -90,7 +97,7 @@ case "$TOOLKIT" in
   *) PER_ROW=2.1; WALL_MAX=5000 ;;
 esac
 DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
-  --label "$TOOLKIT" \
+  --label "$TAG" \
   --dh "$DH" \
   --app-regex "^($APPS_RE)\$" \
   --spawn "$SPAWN" \
@@ -104,8 +111,8 @@ DESKHAND_CACHE_TRACE=1 python3 -u bench/cache_bench.py \
   --max-calls-per-row "$PER_ROW" \
   --min-call-limit 250 \
   --wall-guards-max-rows "$WALL_MAX" \
-  --out "artifacts/cache-bench-$TOOLKIT.json" \
-  --md "artifacts/cache-bench-$TOOLKIT.md"
+  --out "artifacts/cache-bench-$TAG.json" \
+  --md "artifacts/cache-bench-$TAG.md"
 brc=$?
 
 if [ "$rc" -ne 0 ]; then exit "$rc"; fi

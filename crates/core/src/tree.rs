@@ -651,6 +651,15 @@ fn hides_value(n: &Node) -> bool {
     takes_text && { let t = n.title.to_ascii_lowercase(); t.contains("password") || t.contains("passcode") }
 }
 
+/// A label that names a secret: a password, a one-time or verification code, a PIN, a card number. The same words the
+/// browser's form reader uses (`crates/browser/src/forms.rs`), for a platform whose toolkit can hand over a hidden field's
+/// text with no role to say what it is (GTK 4.18 on Linux). Wider than `hides_value`, which judges the text view.
+pub fn name_looks_secret(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["password", "passcode", "passphrase", "one-time", "one time", "verification code", "security code", "authentication code", "auth code", "sms code", "recovery code", "backup code", "2fa", "mfa", "two-factor", "two factor", "card number", "credit card", "cvv", "cvc", "social security", "ssn"].iter().any(|w| n.contains(w))
+        || n.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin" || w == "otp")
+}
+
 /// The value search and suggestions may look at: none for a secret field.
 fn searchable_value(n: &Node) -> Option<&str> {
     if hides_value(n) { None } else { n.value.as_deref() }
@@ -698,6 +707,16 @@ fn edit_distance(a: &str, b: &str, max: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_naming_a_secret_is_seen_whole_words_for_pin_and_otp() {
+        for yes in ["Password", "Account passcode", "PIN", "Enter PIN code", "OTP", "Verification code", "Card number"] {
+            assert!(name_looks_secret(yes), "{yes}");
+        }
+        for no in ["Name", "Opinion", "Spinner", "Hotpot", "", "Notes"] {
+            assert!(!name_looks_secret(no), "{no}");
+        }
+    }
 
     fn sample() -> Node {
         Node::new("", "AXApplication").with_children(vec![

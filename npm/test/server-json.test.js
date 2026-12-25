@@ -86,8 +86,11 @@ test('there is an OCI entry for the sandbox image, pinned to this version', () =
   assert.ok(m, `not a registry/name:tag reference: ${oci.identifier}`);
   assert.equal(m[2], server.version, 'the image tag is the release version');
   assert.notEqual(m[2], 'latest');
-  assert.equal(new URL(oci.registryBaseUrl).host, m[1].split('/')[0], "registryBaseUrl is the identifier's registry");
-  assert.equal(oci.registryBaseUrl, 'https://ghcr.io');
+  // The registry refuses an OCI package that has registryBaseUrl (or fileSha256): the registry is the identifier's
+  // first part. The registry's own validator (scripts/validate-mcp-registry.sh) refused the entry while it had one.
+  assert.equal(oci.registryBaseUrl, undefined, 'an OCI package must not have registryBaseUrl');
+  assert.equal(oci.fileSha256, undefined, 'an OCI package must not have fileSha256');
+  assert.equal(m[1].split('/')[0], 'ghcr.io');
   assert.ok(m[1].startsWith(`ghcr.io/${server.name.split('/')[0].replace('io.github.', '')}/`), 'the image lives under the repository owner');
   assert.equal(oci.runtimeHint, 'docker', 'runtimeArguments need a runtime hint');
   assert.equal(oci.transport.type, 'stdio');
