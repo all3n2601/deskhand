@@ -365,11 +365,12 @@ def evaluate_checks(args, results):
                 f"cached={c['median_wall_ms']}ms uncached={u['median_wall_ms']}ms limit={limit:.1f}ms",
             )
         # Guard 1b: where the platform's cache is expected to win, cached must beat uncached by a clear margin.
-        if timed and args.min_cached_speedup is not None and n >= args.min_speedup_rows and c["median_wall_ms"] and u["median_wall_ms"] is not None:
+        need = args.min_cached_speedup if n >= args.min_speedup_rows else args.min_cached_speedup_below
+        if timed and need is not None and c["median_wall_ms"] and u["median_wall_ms"] is not None:
             speedup = u["median_wall_ms"] / c["median_wall_ms"]
             add(
-                f"n={n}: cached at least {args.min_cached_speedup}x faster",
-                speedup >= args.min_cached_speedup,
+                f"n={n}: cached at least {need}x faster",
+                speedup >= need,
                 f"cached={c['median_wall_ms']}ms uncached={u['median_wall_ms']}ms speedup={speedup:.2f}x",
             )
         # Guard 1c: a fixed per-row call cost (for platforms whose toolkits expose no usable bulk cache, so
@@ -495,6 +496,7 @@ def main():
     ap.add_argument("--max-calls-per-row", type=float, default=None, help="Cap cached calls at this many per row (+ --min-call-limit) at every size")
     ap.add_argument("--min-cached-speedup", type=float, default=None, help="Require uncached/cached median wall time >= this")
     ap.add_argument("--min-speedup-rows", type=int, default=0, help="Apply --min-cached-speedup only from this many rows")
+    ap.add_argument("--min-cached-speedup-below", type=float, default=None, help="Below --min-speedup-rows, require this speedup instead (default: none there)")
     ap.add_argument("--wall-guards-max-rows", type=int, default=None, help="Apply the wall-time guards only up to this many rows (call-count guards still apply at every size)")
     ap.add_argument("--min-call-limit", type=float, default=50.0)
     ap.add_argument("--max-calls-300", type=int, default=None)
@@ -535,6 +537,7 @@ def main():
             "max_calls_per_row": args.max_calls_per_row,
             "min_cached_speedup": args.min_cached_speedup,
             "min_speedup_rows": args.min_speedup_rows,
+            "min_cached_speedup_below": args.min_cached_speedup_below,
             "wall_guards_max_rows": args.wall_guards_max_rows,
             "max_calls_300": args.max_calls_300,
             "max_calls_1000": args.max_calls_1000,

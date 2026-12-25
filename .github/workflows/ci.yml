@@ -223,7 +223,7 @@ jobs:
   # if an earlier one failed; the raw UI Automation dumps and deskhand's trees are uploaded whatever happened.
   windows-uia-toolkits:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -247,6 +247,21 @@ jobs:
           name: windows-uia-toolkit-dumps
           path: toolkit-dumps
           if-no-files-found: warn
+      # R5.3: the WPF and WinUI cached-against-uncached timings (ci/windows-uia-toolkits.ps1 runs bench/cache_bench.py)
+      - name: Publish cache benchmark summary (WPF, WinUI)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if ls artifacts/cache-bench-*.md >/dev/null 2>&1; then
+            cat artifacts/cache-bench-*.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: cache-bench-windows-toolkits
+          path: artifacts/cache-bench-*
+          if-no-files-found: warn
+          retention-days: 14
 
   # The Python SDK (sdk/python): unit tests against an in-process mock daemon, then (on one leg) an
   # integration test against the real daemon's fake backend. No real apps are touched.
