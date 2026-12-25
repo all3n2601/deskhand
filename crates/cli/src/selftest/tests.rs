@@ -1102,7 +1102,8 @@ fn a_new_window_is_told_by_title_not_by_position() {
     let one = std::slice::from_ref(&doc);
     assert_eq!(checks::new_window(one, &[w("0", "Untitled 44")]).map(|x| x.title), Some("Untitled 44".into()), "a window that replaced the listed one is new");
     assert_eq!(checks::new_window(one, &[w("0", "Untitled"), w("1", "doc.txt")]).map(|x| x.title), Some("Untitled".into()));
-    assert_eq!(checks::new_window(&[w("0", "Untitled")], &[w("0", "Untitled"), w("1", "Untitled")]).map(|x| x.id), Some("0".into()), "a second window of the same title is new");
+    assert!(checks::new_window(&[w("0", "Untitled")], &[w("0", "Untitled"), w("1", "Untitled")]).is_none(), "a second window of a title already listed cannot be told from the first: none is named");
+    assert_eq!(checks::new_window(one, &[w("0", "doc.txt"), w("1", "Untitled 45")]).map(|x| x.id), Some("1".into()), "named with its id after it appeared");
     assert!(checks::new_window(one, one).is_none());
     assert!(checks::new_window(&[doc.clone(), w("1", "Untitled")], &[w("0", "Untitled")]).is_none(), "a window that went is not a new one");
 }
@@ -1233,4 +1234,45 @@ fn a_check_after_another_window_came_and_went_still_finds_the_document() {
     let a = ctx.doc_area().expect("found again");
     assert_eq!(a.role, "TextArea");
     assert!(tools_called(&ctx.calls, "open_resource").len() == 1, "opened again, in the background, once");
+}
+
+#[test]
+fn a_window_minimized_or_hidden_is_not_taken_for_another_space() {
+    // the window server's "not on screen" is also a minimized window or a hidden app: then on_this_space answers None, and a
+    // check that would skip for the Space fails instead (space_verdict in deskhand-platform-macos decides; tested there)
+    for (name, check) in [("leases-min", "r7.6-window-leases"), ("picker-min", "r3.10-file-picker")] {
+        let (mut svc, _st) = sim_svc(name, true);
+        svc.space = None;
+        let desk = svc.session("x").unwrap();
+        let (v, _, _) = ctx_run(check, &mut svc, desk);
+        assert_eq!(v.status, Status::Fail, "{check}: {}", v.reason);
+        assert!(!v.reason.contains("full-screen terminal"), "not the Space skip: {check}: {}", v.reason);
+    }
+}
+
+#[test]
+fn the_lease_check_fails_when_file_new_gives_no_window_on_the_space_in_front() {
+    let (mut svc, _st) = sim_svc("leases-nonew", false);
+    let inner = svc.handler.clone();
+    svc.handler = Rc::new(RefCell::new(move |name: &str, a: &Value| {
+        if name == "menu_action" { return Reply::ok("chose File > New (NOT verified)"); }
+        (inner.borrow_mut())(name, a)
+    }));
+    let desk = svc.session("x").unwrap();
+    let (v, calls, _) = ctx_run("r7.6-window-leases", &mut svc, desk);
+    assert_eq!(v.status, Status::Fail, "{}", v.reason);
+    assert!(v.reason.contains("did not give a second listed window"), "{}", v.reason);
+    assert!(tools_called(&calls, "manage_window").is_empty(), "nothing leased, nothing closed: {calls:?}");
+}
+
+#[test]
+fn the_lease_check_closes_only_the_window_it_made_by_its_id() {
+    let (mut svc, st) = sim_svc("leases-close", false);
+    let desk = svc.session("x").unwrap();
+    let (_v, calls, _) = ctx_run("r7.6-window-leases", &mut svc, desk);
+    let closes: Vec<_> = tools_called(&calls, "manage_window").into_iter().filter(|c| c["args"]["op"] == "close").collect();
+    assert_eq!(closes.len(), 1, "{calls:?}");
+    assert_eq!(closes[0]["args"]["id"], "1", "the id it had when it appeared");
+    assert_eq!(closes[0]["args"]["title"], "Untitled 44");
+    assert_eq!(st.borrow().wins, [format!("deskhand-selftest-{TOKEN}.txt")]);
 }

@@ -11,11 +11,12 @@ use std::time::Duration;
 
 pub fn run(ctx: &mut Ctx) -> Verdict { done(go(ctx)) }
 
-/// The first window in `after` that `before` did not have: its title is listed more times after than before. Windows are told
-/// apart by title because ids are positions, which a new window renumbers.
+/// The window in `after` that `before` did not have, with the id it has in `after`: one whose title was not listed before and is
+/// listed once now. Windows are told apart by title because ids are positions, which a new window renumbers; a new window whose
+/// title another window already had cannot be told from it, so none is named (and so none is closed).
 pub fn new_window(before: &[Win], after: &[Win]) -> Option<Win> {
     let n = |ws: &[Win], t: &str| ws.iter().filter(|w| w.title == t).count();
-    after.iter().find(|w| n(after, &w.title) > n(before, &w.title)).cloned()
+    after.iter().find(|w| n(before, &w.title) == 0 && n(after, &w.title) == 1).cloned()
 }
 
 fn go(ctx: &mut Ctx) -> Step<Verdict> {

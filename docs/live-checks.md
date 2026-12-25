@@ -141,8 +141,9 @@ row a check covers is refused (exit 2), not taken as "nothing to run".
 - *screen check fails with Screen Recording*: grant it to your terminal and run `--only R2.5`.
 - *`r7.6-window-leases` or `r3.10-file-picker` skipped: TextEdit's windows are on another Space*: your terminal is full-screen, so
   TextEdit opened behind it on the desktop Space, where accessibility lists at most one of its windows. The kit asks the window
-  server (`CGWindowListCopyWindowInfo`: the scratch window is known but not on screen) before it says so; when it cannot tell (no
-  Screen Recording), a missing window or panel is a failure instead. Take the terminal out of full screen and run `--only R7.6,R3.10`.
+  server (`CGWindowListCopyWindowInfo`: the scratch window is known but not on screen) and accessibility (TextEdit not hidden, the
+  window not listed as minimized) before it says so; when it cannot tell (no Screen Recording, a hidden app, a minimized window), a
+  missing window or panel is a failure instead. Take the terminal out of full screen and run `--only R7.6,R3.10`.
 - *a foreground step fails with "the front was not handed back"*: that is a finding for R1.3; the sitting stopped there on purpose.
 - *TextEdit did not quit at the end*: it had unsaved scratch changes; quit it and choose Don't Save (the files are gone anyway).
 - *your own daemon ignores everything after the sitting*: the Escape check stopped it too; `deskhand resume --daemon`.

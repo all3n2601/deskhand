@@ -63,11 +63,15 @@ fn go(ctx: &mut Ctx) -> Step<Verdict> {
         (_, None) => Ok(Verdict::fail(format!("File > New did not give a second listed window: {}", menu.as_ref().map(first).unwrap_or_default()))),
     };
     if let Some(w) = made {
-        // ids are positions: find it again by title before closing it
+        // close only the window this check made: the id it had when it appeared, still holding its title (`manage_window` checks
+        // the title at that id again before it acts). A window that moved, or a different one there, is left alone and named.
         let now = windows(&ctx.tool("list_windows", json!({"app": APP})).text);
-        let id = now.iter().find(|x| x.title == w.title).map(|x| x.id.clone()).unwrap_or(w.id);
-        let c = ctx.tool("manage_window", json!({"app": APP, "id": id, "title": w.title, "op": "close"}));
-        if c.error { ctx.svc.tell(&format!("r7.6: the window it opened ({}) did not close: {}", w.title, first(&c))); }
+        if now.iter().any(|x| x.id == w.id && x.title == w.title) {
+            let c = ctx.tool("manage_window", json!({"app": APP, "id": w.id, "title": w.title, "op": "close"}));
+            if c.error { ctx.svc.tell(&format!("r7.6: the window it opened ({}) did not close: {}", w.title, first(&c))); }
+        } else {
+            ctx.svc.tell(&format!("r7.6: the window it opened ({}) is no longer at {}: not closed", w.title, w.id));
+        }
     }
     ctx.ensure_doc();
     v
