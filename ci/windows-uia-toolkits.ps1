@@ -55,7 +55,43 @@ try {
     $env:RAW_DUMP_CMD = "powershell -NoProfile -ExecutionPolicy Bypass -File ci\windows-uia-toolkits\uia-dump.ps1 $app"
     python -u ci\linux\toolkit_check.py $Toolkit 2>&1 | Tee-Object -FilePath (Join-Path $out "check.log")
     $rc = $LASTEXITCODE
-    exit $rc
+
+    # R5.3: cached (CacheRequest) against uncached reads of the virtualizing toolkits at 100 to 5,000 rows. WinForms is timed
+    # by the windows-uia job (its list fixture). WPF and WinUI build only the rows near the view, so a read costs the same at
+    # every size. Measured on CI (run 51732776239, list only): WPF 23 calls (uncached 206) and 1.37x to 1.64x faster, WinUI
+    # 21 calls (uncached 180) and 1.66x to 1.67x, flat from 100 to 5,000 rows. Gates: at most 40 calls, calls growing at
+    # most 1.2x from 300 to 5,000 rows, and cached at least 1.15x faster (below the lowest measured 1.37x, for runner noise).
+    $brc = 0
+    if ($Toolkit -ne "winforms") {
+        if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        Get-Process -Name $app -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+        Write-Host "=== cache timing benchmark [$Toolkit] (R5.3)"
+        New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
+        $sizes = if ($env:CACHE_BENCH_SIZES) { $env:CACHE_BENCH_SIZES } else { "100,300,1000,5000" }
+        $passes = if ($env:CACHE_BENCH_PASSES) { $env:CACHE_BENCH_PASSES } else { "5" }
+        $env:DESKHAND_CACHE_TRACE = "1"
+        python -u bench/cache_bench.py `
+            --label $Toolkit `
+            --dh $dh `
+            --app-regex "^deskhand-fixture$" `
+            --spawn ('"{0}"' -f "$bin\$app.exe") `
+            --sizes $sizes `
+            --passes $passes `
+            --table-rows 0 `
+            --settle-s 3 `
+            --min-cached-speedup 1.15 `
+            --max-call-growth-ratio 1.2 `
+            --max-calls-300 40 `
+            --max-calls-1000 40 `
+            --max-calls-5000 40 `
+            --out "artifacts/cache-bench-$Toolkit.json" `
+            --md "artifacts/cache-bench-$Toolkit.md"
+        $brc = $LASTEXITCODE
+        Remove-Item Env:DESKHAND_CACHE_TRACE -ErrorAction SilentlyContinue
+    }
+    if ($rc -ne 0) { exit $rc }
+    exit $brc
 } finally {
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
     Get-Process -Name $app -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

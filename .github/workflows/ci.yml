@@ -183,9 +183,10 @@ jobs:
             -e DESKHAND_SMOKE_HARDENED=1 \
             deskhand-sandbox:ci smoke
 
-  # The same checks against more real toolkits (R2.10): GTK3, GTK4 and Qt 5 and 6 each show a long list and a
+  # The same checks against more real toolkits (R2.10): GTK3, GTK4, Qt 6 and Electron each show a long list and a
   # table (rows folded off-screen, bounds, clipping to the scroll area), a dialog, a text field and buttons over
-  # AT-SPI. One build, one install, then one step per toolkit; every step runs even if an earlier one failed.
+  # AT-SPI; GTK4 and Qt 6 again at other versions in a Debian trixie container; then real applications. One build,
+  # one install, then one step per toolkit; every step runs even if an earlier one failed.
   linux-atspi-toolkits:
     runs-on: ubuntu-latest
     steps:
@@ -207,7 +208,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk4
       # Qt 5 (PyQt5 from apt) was tried and is not here: its accessibility bridge never registers with the registry in
-      # this session ("Not connected to D-Bus server"), so there is nothing to read; see docs/conformance.md.
+      # this session ("Not connected to D-Bus server"), so there is nothing to read; the same on Debian trixie (Qt 5.15.15,
+      # `sh ci/linux/trixie-toolkits.sh qt5`); see docs/conformance.md.
       - name: Qt6 (PyQt6)
         if: ${{ !cancelled() }}
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh qt6
@@ -217,6 +219,22 @@ jobs:
         run: |
           npm install --prefix ci/linux/toolkits/electron --no-save --no-audit --no-fund electron@33
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh electron
+      # The same fixtures, driver and benchmark on other toolkit versions than the runner's (ubuntu-latest is Ubuntu 26.04:
+      # GTK 4.22, Qt 6.10): GTK 4.18 and Qt 6.8 from Debian trixie, in a container on this runner (ci/linux/trixie-toolkits.sh;
+      # the image is built once, by the first of these steps). Qt 5.15 was tried there too and still never registers.
+      - name: GTK4 (Debian trixie, GTK 4.18)
+        if: ${{ !cancelled() }}
+        run: sh ci/linux/trixie-toolkits.sh gtk4
+      - name: Qt6 (Debian trixie, Qt 6.8)
+        if: ${{ !cancelled() }}
+        run: sh ci/linux/trixie-toolkits.sh qt6
+      # Real applications, not fixtures (ci/linux/real_apps_check.py): GNOME Calculator (GTK4, libadwaita), a GTK3 file
+      # chooser on /usr/bin (yad) and the GTK3 widget factory, started and killed under Xvfb.
+      - name: Real applications (GNOME Calculator, a GTK3 file chooser, GTK3 widget factory)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y --no-install-recommends gnome-calculator yad gtk-3-examples
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-real-apps.sh
       - name: Publish cache benchmark summary (Linux)
         if: ${{ !cancelled() }}
         run: |
@@ -264,7 +282,7 @@ jobs:
   # if an earlier one failed; the raw UI Automation dumps and deskhand's trees are uploaded whatever happened.
   windows-uia-toolkits:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -288,6 +306,21 @@ jobs:
           name: windows-uia-toolkit-dumps
           path: toolkit-dumps
           if-no-files-found: warn
+      # R5.3: the WPF and WinUI cached-against-uncached timings (ci/windows-uia-toolkits.ps1 runs bench/cache_bench.py)
+      - name: Publish cache benchmark summary (WPF, WinUI)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if ls artifacts/cache-bench-*.md >/dev/null 2>&1; then
+            cat artifacts/cache-bench-*.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: cache-bench-windows-toolkits
+          path: artifacts/cache-bench-*
+          if-no-files-found: warn
+          retention-days: 14
 
   # The Python SDK (sdk/python): unit tests against an in-process mock daemon, then (on one leg) an
   # integration test against the real daemon's fake backend. No real apps are touched.
@@ -601,6 +634,27 @@ jobs:
           winget --version
       - name: Generate, check against the pinned schemas, winget validate
         run: node scripts/validate-packages.mjs --only gen,schema,winget
+
+  # The MCP registry entry (R8.3; docs/packaging-validation.md): npm/server.json checked with the official registry's
+  # own validation code, built from a pinned commit of modelcontextprotocol/registry, plus the registry's anonymous
+  # publish-time lookups (npm metadata, the OCI image's labels on ghcr.io). Nothing is sent to the registry, nothing is
+  # published, no secret. A failed lookup is a warning (nothing is published yet); a rule the entry breaks fails the
+  # job, and five broken copies must be refused. The runner's Go fetches the toolchain the registry's go.mod names.
+  mcp-registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - run: go version
+      - name: Validate npm/server.json with the registry's validators
+        env:
+          GOTOOLCHAIN: auto
+        run: node scripts/validate-mcp-registry.mjs --online --mutations
 
   # Both extensions built with extension/build.sh and zipped (manifest.json at the root, the layout the
   # browser stores take), after checking that every version in the tree is the workspace version and that the

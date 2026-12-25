@@ -45,7 +45,6 @@
     },
     {
       "registryType": "oci",
-      "registryBaseUrl": "https://ghcr.io",
       "identifier": "ghcr.io/all3n2601/deskhand-sandbox:0.0.1",
       "transport": {
         "type": "stdio"

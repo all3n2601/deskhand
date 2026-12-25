@@ -155,10 +155,10 @@ How: the arguments every acting tool repeats (`return_state`, `state_mode`, `set
 ## Cached vs uncached tree reads on Linux and Windows (R5.3, R2.11): CI-hosted runner, 23 December 2026
 **CI-hosted runner, not a desktop**: GitHub's `ubuntu-latest` (Ubuntu 24.04, 4 vCPUs, Xvfb) and `windows-latest` (Windows Server 2022, 4 vCPUs). Shared, virtualised machines, so read the ratios, not the milliseconds: the same build measured 2.21x to 2.92x on Windows in different runs.
 - **Nothing here ran on a real desktop.** The desktop checks are in [manual-tests.md](manual-tests.md) and have not been run yet.
-- **Not covered:** cached-vs-uncached timing on WPF and WinUI (virtualised lists that create rows as they scroll), and on any Windows list other than the WinForms `ListView` fixture. The `windows-uia-toolkits` job reads WPF and WinUI fixtures for correctness only; it does not time the cache.
+- **Not covered:** cached-vs-uncached timing on any Windows list other than the WinForms `ListView`, WPF `ListBox` and WinUI `ListView` fixtures (WPF's `DataGrid` and the WinUI table are left out of the timed runs, `TABLE_ROWS=0`).
 - **Not checked by any gate:** a window with many on-screen controls outside a list.
 
-Reproduce: `bench/cache_bench.py`, run by the `linux-atspi-toolkits` and `windows-uia` jobs (`ci/linux-atspi-toolkits.sh`, `ci/windows-uia-test.ps1`), which upload `cache-bench-*.json` / `.md` as the `cache-bench-linux` and `cache-bench-windows` artifacts. For each list size it starts the fixture with that many rows, keeps two warm `deskhand mcp` servers (one plain, one with `DESKHAND_NO_CACHE=1`), drops a warm-up read and times 5 shuffled `read_tree` reads on each. The tables give the median wall time of one `read_tree` call (worst in brackets) and `Metrics.platform_calls` for it. "Match" is the cached and uncached outputs compared byte for byte; every size of every toolkit matched.
+Reproduce: `bench/cache_bench.py`, run by the `linux-atspi-toolkits`, `windows-uia` and `windows-uia-toolkits` jobs (`ci/linux-atspi-toolkits.sh`, `ci/windows-uia-test.ps1`, `ci/windows-uia-toolkits.ps1`), which upload `cache-bench-*.json` / `.md` as the `cache-bench-linux`, `cache-bench-windows` and `cache-bench-windows-toolkits` artifacts. For each list size it starts the fixture with that many rows, keeps two warm `deskhand mcp` servers (one plain, one with `DESKHAND_NO_CACHE=1`), drops a warm-up read and times 5 shuffled `read_tree` reads on each. The tables give the median wall time of one `read_tree` call (worst in brackets) and `Metrics.platform_calls` for it. "Match" is the cached and uncached outputs compared byte for byte; every size of every toolkit matched.
 
 **Windows, WinForms `ListView` (`ci/windows/list_fixture.cs`), run 51440360212 (run 51447281634, on a slower runner, in brackets):**
 
@@ -174,9 +174,24 @@ The first cached read measured (run 51411479407) was 0.44x to 0.60x of uncached.
 **The call count is not constant in general.** It is one call per on-screen element that is not inside a small control. That is 32 for this fixture at every list length, but a toolbar of 30 buttons in a pane costs about 30 calls, and a form of many panes and groups costs one per pane and group. Those reads are still far fewer round trips than the per-node walk, which makes 2 to 3 calls per element. Only the `ListView` fixture is gated.
 
 Gates (`ci/windows-uia-test.ps1`):
-- cached at least 1.6x faster at every size (the measured lowest is 2.21x; the subtree request this replaced measured 0.44x to 0.91x);
+- cached at least 1.6x faster from 300 rows and 1.35x below (the measured lowest on CI is 2.21x; the subtree request this replaced measured 0.44x to 0.91x; on a real Windows 11 desktop, #185, the 100-row read measured 1.48x to 1.63x in five runs, so 1.6x at every size failed there four runs in five);
 - at most 40 calls;
 - calls growing at most 1.2x from 300 to 5,000 rows.
+
+**Windows, WPF `ListBox` and WinUI 3 `ListView` (`ci/windows-uia-toolkits/`, list only), run 51732776239:**
+
+| Toolkit | Rows | Cached ms | Uncached ms | Speedup | Cached calls | Uncached calls |
+|---|---:|---:|---:|---:|---:|---:|
+| WPF (.NET 8) | 100 | 98.9 | 162.5 | 1.64x | 23 | 206 |
+| | 300 | 110.7 | 157.4 | 1.42x | 23 | 206 |
+| | 1,000 | 111.4 | 154.5 | 1.39x | 23 | 206 |
+| | 5,000 | 110.8 | 151.8 | 1.37x | 23 | 206 |
+| WinUI 3 (Windows App SDK 1.6) | 100 | 50.1 | 83.2 | 1.66x | 21 | 180 |
+| | 300 | 49.8 | 82.8 | 1.66x | 21 | 180 |
+| | 1,000 | 50.0 | 83.4 | 1.67x | 21 | 180 |
+| | 5,000 | 50.1 | 83.4 | 1.67x | 21 | 180 |
+
+Both lists virtualize: only the rows near the view exist for UI Automation, so a read costs the same at every length, cached or not, and the cache saves about 9 of every 10 calls. The speedup is smaller than WinForms' because there are few elements to save calls on. Gates (`ci/windows-uia-toolkits.ps1`): cached at least 1.15x faster (the lowest measured is 1.37x), at most 40 calls, calls growing at most 1.2x from 300 to 5,000 rows, and cached and uncached output identical. One run, CI-hosted runner only.
 
 A read that reaches 20,000 on-screen elements, or 200,000 in all, is cut there and counts what it left out. It no longer abandons the cache and starts the per-node walk over.
 
