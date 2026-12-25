@@ -142,9 +142,10 @@ jobs:
             -e DESKHAND_SMOKE_HARDENED=1 \
             deskhand-sandbox:ci smoke
 
-  # The same checks against more real toolkits (R2.10): GTK3, GTK4 and Qt 5 and 6 each show a long list and a
+  # The same checks against more real toolkits (R2.10): GTK3, GTK4, Qt 6 and Electron each show a long list and a
   # table (rows folded off-screen, bounds, clipping to the scroll area), a dialog, a text field and buttons over
-  # AT-SPI. One build, one install, then one step per toolkit; every step runs even if an earlier one failed.
+  # AT-SPI; GTK4 and Qt 6 again at other versions in a Debian trixie container; then real applications. One build,
+  # one install, then one step per toolkit; every step runs even if an earlier one failed.
   linux-atspi-toolkits:
     runs-on: ubuntu-latest
     steps:
@@ -166,7 +167,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh gtk4
       # Qt 5 (PyQt5 from apt) was tried and is not here: its accessibility bridge never registers with the registry in
-      # this session ("Not connected to D-Bus server"), so there is nothing to read; see docs/conformance.md.
+      # this session ("Not connected to D-Bus server"), so there is nothing to read; the same on Debian trixie (Qt 5.15.15,
+      # `sh ci/linux/trixie-toolkits.sh qt5`); see docs/conformance.md.
       - name: Qt6 (PyQt6)
         if: ${{ !cancelled() }}
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh qt6
@@ -176,6 +178,22 @@ jobs:
         run: |
           npm install --prefix ci/linux/toolkits/electron --no-save --no-audit --no-fund electron@33
           dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-toolkits.sh electron
+      # The same fixtures, driver and benchmark on other toolkit versions than the runner's (ubuntu-latest is Ubuntu 26.04:
+      # GTK 4.22, Qt 6.10): GTK 4.18 and Qt 6.8 from Debian trixie, in a container on this runner (ci/linux/trixie-toolkits.sh;
+      # the image is built once, by the first of these steps). Qt 5.15 was tried there too and still never registers.
+      - name: GTK4 (Debian trixie, GTK 4.18)
+        if: ${{ !cancelled() }}
+        run: sh ci/linux/trixie-toolkits.sh gtk4
+      - name: Qt6 (Debian trixie, Qt 6.8)
+        if: ${{ !cancelled() }}
+        run: sh ci/linux/trixie-toolkits.sh qt6
+      # Real applications, not fixtures (ci/linux/real_apps_check.py): GNOME Calculator (GTK4, libadwaita), a GTK3 file
+      # chooser on /usr/bin (yad) and the GTK3 widget factory, started and killed under Xvfb.
+      - name: Real applications (GNOME Calculator, a GTK3 file chooser, GTK3 widget factory)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y --no-install-recommends gnome-calculator yad gtk-3-examples
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24" sh ci/linux-atspi-real-apps.sh
       - name: Publish cache benchmark summary (Linux)
         if: ${{ !cancelled() }}
         run: |
