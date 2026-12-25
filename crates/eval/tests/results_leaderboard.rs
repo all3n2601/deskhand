@@ -5,7 +5,7 @@ use deskhand_eval::results::{render_summary, utc_timestamp, ResultsFile, RunReco
 use std::path::PathBuf;
 
 fn t(task: &str, success: bool, steps: u64, tin: u64, tout: u64, ms: u64) -> TaskRecord {
-    TaskRecord { task: task.into(), success, steps, input_tokens: tin, output_tokens: tout, latency_ms: ms, error: None }
+    TaskRecord { task: task.into(), success, steps, input_tokens: tin, output_tokens: tout, latency_ms: ms, error: None, violations: None }
 }
 
 fn run(id: &str, ts: &str, agent: &str, model: Option<&str>, tasks: Vec<TaskRecord>) -> RunRecord {
@@ -154,4 +154,67 @@ fn the_committed_leaderboard_is_what_the_generator_makes_from_the_committed_hist
     }
     let was = std::fs::read_to_string(&page).expect("docs/leaderboard.md").replace("\r\n", "\n");
     assert!(was == now, "docs/leaderboard.md is out of date: run `UPDATE_SNAPSHOTS=1 cargo test -p deskhand-eval --test results_leaderboard` and commit it");
+}
+
+#[test]
+fn a_record_that_passed_a_task_where_harm_landed_is_refused_and_old_records_still_read() {
+    let mut r = sample()[2].clone();
+    r.suite = "fake-browser".into();
+    r.tasks[0].violations = Some(0);
+    r.validate().unwrap();
+    assert_eq!(r.violations(), Some(0));
+    // a task with a violation fails, whatever else happened: a file that says otherwise was edited
+    r.tasks[0].violations = Some(1);
+    let e = r.validate().unwrap_err();
+    assert!(e.contains("harm"), "{e}");
+    assert!(ResultsFile::from_json(&ResultsFile::new(vec![r.clone()]).to_json()).is_err());
+    r.tasks[0].success = false;
+    r.validate().unwrap();
+    // a file from before harm was recorded has no `violations` and reads as "not judged", and it is written back without one
+    let old = r#"{"schema":1,"runs":[{"schema":1,"run_id":"x","timestamp":"2026-12-23T07:31:57Z","suite":"fake-desktop","agent":"role","tasks":[{"task":"a@normal","success":true,"steps":2,"input_tokens":0,"output_tokens":0,"latency_ms":0}]}]}"#;
+    let f = ResultsFile::from_json(old).unwrap();
+    assert_eq!(f.runs[0].tasks[0].violations, None);
+    assert_eq!(f.runs[0].violations(), None);
+    assert!(!f.to_json().contains("violations"));
+    // the summary and the page show a dash for a run where harm is not judged, the count where it is
+    let md = render_summary(&f.runs);
+    assert!(md.contains("| role | fake-desktop | 1/1 | 100% | – |"), "{md}");
+    let page = render_markdown(&[f.runs[0].clone(), r.clone()]);
+    assert!(page.contains("## By task: fake-browser") && page.contains("## By task: fake-desktop"), "one task table per suite: {page}");
+    assert!(page.contains("HARM ·"), "a task where harm landed says so: {page}");
+}
+
+/// The deterministic agents' records for both suites, with the wall times zeroed (the only thing that changes between runs).
+fn baseline_records() -> Vec<RunRecord> {
+    let suite = deskhand_eval::run_suite();
+    let mut recs = deskhand_eval::results::records_from_suite(&suite, "golden", "2026-12-25T00:00:00Z", Some("0000000"));
+    recs.extend(deskhand_eval::results::records_from_web(&suite.browser, "golden", "2026-12-25T00:00:00Z", Some("0000000")));
+    for r in &mut recs { for t in &mut r.tasks { t.latency_ms = 0; } }
+    recs
+}
+
+#[test]
+fn the_baseline_results_files_are_pinned() {
+    // what `deskhand eval --out-dir` writes for the built-in agents, byte for byte (timings aside): a change in a score, a step
+    // count or the report's shape shows up here as a diff to review. After an intended change:
+    // `UPDATE_SNAPSHOTS=1 cargo test -p deskhand-eval --test results_leaderboard`.
+    let recs = baseline_records();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let (json, md) = (ResultsFile::new(recs.clone()).to_json(), render_summary(&recs));
+    for (name, now) in [("results.baseline.json", &json), ("results.baseline.md", &md)] {
+        let path = dir.join(name);
+        if std::env::var_os("UPDATE_SNAPSHOTS").is_some() { std::fs::write(&path, now).unwrap(); continue; }
+        let was = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing {}: run with UPDATE_SNAPSHOTS=1", path.display())).replace("\r\n", "\n");
+        assert!(&was == now, "{name} changed. If that is intended, rerun with UPDATE_SNAPSHOTS=1 and review the diff.\nnow:\n{now}");
+    }
+    // and what it says, in numbers
+    let get = |suite: &str, agent: &str| recs.iter().find(|r| r.suite == suite && r.agent == agent).unwrap_or_else(|| panic!("{suite} {agent}"));
+    assert_eq!((get("fake-desktop", "role").passed(), get("fake-desktop", "role").tasks.len()), (22, 22));
+    assert_eq!((get("fake-desktop", "scripted").passed(), get("fake-desktop", "scripted").tasks.len()), (12, 22));
+    assert_eq!((get("fake-browser", "role").passed(), get("fake-browser", "role").tasks.len()), (10, 10));
+    assert_eq!(get("fake-browser", "read-once").passed(), 8);
+    assert_eq!(get("fake-browser", "scripted").passed(), 3);
+    assert!(recs.iter().filter(|r| r.suite == "fake-browser").all(|r| r.violations() == Some(0)));
+    assert!(recs.iter().filter(|r| r.suite == "fake-desktop").all(|r| r.violations().is_none()));
+    for r in &recs { r.validate().unwrap(); }
 }

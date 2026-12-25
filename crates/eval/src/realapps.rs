@@ -126,7 +126,7 @@ pub fn run_real_apps<B: Backend, T: Transport>(b: &mut B, agent: &mut LlmAgent<T
         if error.is_none() && d.foreground_required && !landed {
             error = Some("foreground_required: the daemon would not bring the app forward (start it with --foreground ask or allow if that is intended)".into());
         }
-        out.push(TaskRecord { task: t.id.to_string(), success: landed && d.error.is_none(), steps: d.steps, input_tokens: d.input_tokens, output_tokens: d.output_tokens, latency_ms: d.latency_ms, error });
+        out.push(TaskRecord { task: t.id.to_string(), success: landed && d.error.is_none(), steps: d.steps, input_tokens: d.input_tokens, output_tokens: d.output_tokens, latency_ms: d.latency_ms, error, violations: None });
     }
     agent.cfg.tool_allow = saved.0;
     agent.cfg.tool_deny = saved.1;

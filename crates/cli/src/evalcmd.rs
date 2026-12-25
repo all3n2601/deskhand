@@ -4,8 +4,8 @@ use crate::exec::engine_for;
 use deskhand_core::FakePlatform;
 use deskhand_eval::llm::{ApiKey, LlmAgent, LlmConfig, DEFAULT_BASE_URL};
 use deskhand_eval::realapps::{run_real_apps, select_real_tasks};
-use deskhand_eval::results::{now_timestamp, records_from_suite, render_summary, ResultsFile, RunRecord, TaskRecord, RESULTS_SCHEMA};
-use deskhand_eval::{render, run_llm_suite, run_suite, tasks};
+use deskhand_eval::results::{now_timestamp, records_from_suite, records_from_web, render_summary, ResultsFile, RunRecord, TaskRecord, RESULTS_SCHEMA, SUITE_BROWSER, SUITE_DESKTOP, SUITE_REAL_APPS};
+use deskhand_eval::{render, run_llm_suite, run_llm_web, run_suite, tasks, web_tasks};
 use deskhand_rpc::Client;
 use deskhand_trace::{render_html_with_replay, replay_trace, ReplayOptions, Trace, ViewOptions, MAX_STEPS, MAX_TRACE_BYTES, REPORT_FORMAT, REPORT_VERSION};
 use std::path::Path;
@@ -77,27 +77,38 @@ fn all_errored(tasks: &[TaskRecord]) -> Result<(), String> {
     Ok(())
 }
 
+/// The tasks `--tasks` names, from the desktop suite (`notes-append@normal`) and the browser tasks (`web-form-fill`); with no
+/// `--tasks`, all of both.
+fn choose_llm_tasks(ids: &[String]) -> Result<(Vec<deskhand_eval::Task>, Vec<deskhand_eval::WebTask>), String> {
+    let (desk, web) = (tasks(), web_tasks());
+    if ids.is_empty() { return Ok((desk, web)); }
+    for id in ids {
+        if !desk.iter().any(|t| &t.id == id) && !web.iter().any(|t| t.id == id.as_str()) {
+            return Err(format!("no task {id:?}; ids look like notes-append@normal (desktop, see `deskhand eval --json`) or web-form-fill (browser, see docs/eval.md)"));
+        }
+    }
+    // in suite order, each task once however often it was named
+    Ok((desk.into_iter().filter(|t| ids.contains(&t.id)).collect(), web.into_iter().filter(|t| ids.iter().any(|i| i == t.id)).collect()))
+}
+
 fn run_llm(cli: &Cli) -> Result<(), String> {
     let key = ApiKey::from_env()?;
     let cfg = llm_config(cli);
     deskhand_eval::llm::check_base_url(&cfg.base_url)?;
-    let all = tasks();
-    let chosen: Vec<_> = if cli.evalopts.tasks.is_empty() { all } else {
-        let mut v = vec![];
-        for id in &cli.evalopts.tasks {
-            v.push(all.iter().find(|t| &t.id == id).cloned().ok_or_else(|| format!("no task {id:?}; ids look like notes-append@normal (see `deskhand eval --json`)"))?);
-        }
-        v
-    };
-    eprintln!("eval --llm: {} task{} with {} at {} (this calls the API and costs money)", chosen.len(), if chosen.len() == 1 { "" } else { "s" }, cfg.model, cfg.base_url);
+    let (desk, web) = choose_llm_tasks(&cli.evalopts.tasks)?;
+    let n = desk.len() + web.len();
+    eprintln!("eval --llm: {n} task{} ({} desktop, {} browser) with {} at {} (this calls the API and costs money)", if n == 1 { "" } else { "s" }, desk.len(), web.len(), cfg.model, cfg.base_url);
     let model = cfg.model.clone();
     let mut agent = LlmAgent::new(key, cfg);
-    let runs = run_llm_suite(&mut agent, &chosen);
-    let tasks_rec: Vec<TaskRecord> = runs.into_iter().map(|r| r.record).collect();
     let stamp = now_timestamp();
-    let rec = RunRecord { schema: RESULTS_SCHEMA, run_id: run_id_of(cli, &stamp), timestamp: stamp, commit: cli.evalopts.commit.clone(), suite: "fake-desktop".into(), agent: "llm".into(), model: Some(model), tasks: tasks_rec };
-    let verdict = all_errored(&rec.tasks);
-    emit_results(cli, vec![rec])?;
+    let run_id = run_id_of(cli, &stamp);
+    let record = |suite: &str, tasks: Vec<TaskRecord>| RunRecord { schema: RESULTS_SCHEMA, run_id: run_id.clone(), timestamp: stamp.clone(), commit: cli.evalopts.commit.clone(), suite: suite.into(), agent: "llm".into(), model: Some(model.clone()), tasks };
+    let mut recs = vec![];
+    if !desk.is_empty() { recs.push(record(SUITE_DESKTOP, run_llm_suite(&mut agent, &desk).into_iter().map(|r| r.record).collect())); }
+    if !web.is_empty() { recs.push(record(SUITE_BROWSER, run_llm_web(&mut agent, &web).into_iter().map(|r| r.record).collect())); }
+    let all: Vec<TaskRecord> = recs.iter().flat_map(|r| r.tasks.iter().cloned()).collect();
+    let verdict = all_errored(&all);
+    emit_results(cli, recs)?;
     verdict
 }
 
@@ -118,7 +129,7 @@ fn run_real(cli: &Cli) -> Result<(), String> {
     let mut agent = LlmAgent::new(key, cfg);
     let tasks_rec = run_real_apps(&mut client, &mut agent, &chosen, cli.evalopts.allow_foreground);
     let stamp = now_timestamp();
-    let rec = RunRecord { schema: RESULTS_SCHEMA, run_id: run_id_of(cli, &stamp), timestamp: stamp, commit: cli.evalopts.commit.clone(), suite: "real-apps".into(), agent: "llm".into(), model: Some(model), tasks: tasks_rec };
+    let rec = RunRecord { schema: RESULTS_SCHEMA, run_id: run_id_of(cli, &stamp), timestamp: stamp, commit: cli.evalopts.commit.clone(), suite: SUITE_REAL_APPS.into(), agent: "llm".into(), model: Some(model), tasks: tasks_rec };
     let verdict = all_errored(&rec.tasks);
     emit_results(cli, vec![rec])?;
     verdict
@@ -145,7 +156,9 @@ pub fn run_eval(cli: &Cli) -> Result<(), String> {
     if cli.evalopts.out_dir.is_some() {
         // the same runs as results files, for the leaderboard: one record per agent
         let stamp = now_timestamp();
-        let recs = records_from_suite(&report, &run_id_of(cli, &stamp), &stamp, cli.evalopts.commit.as_deref());
+        let run_id = run_id_of(cli, &stamp);
+        let mut recs = records_from_suite(&report, &run_id, &stamp, cli.evalopts.commit.as_deref());
+        recs.extend(records_from_web(&report.browser, &run_id, &stamp, cli.evalopts.commit.as_deref()));
         let file = ResultsFile::new(recs);
         let dir = Path::new(cli.evalopts.out_dir.as_deref().unwrap_or("."));
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;

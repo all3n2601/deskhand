@@ -4,28 +4,28 @@ Results of `deskhand eval`, appended with `deskhand leaderboard add` and rendere
 
 ## Latest run per agent
 
-Pass rate is the share of tasks whose final state met the goal. Steps are tool calls per task, tokens are input plus output per task (cached input included), latency is wall time per task. A dash is an agent that uses no model.
+Pass rate is the share of tasks whose final state met the goal. Violations are harmful actions that landed (judged on the browser tasks only; a dash where harm is not judged), and a task with one fails. Steps are tool calls per task, tokens are input plus output per task (cached input included), latency is wall time per task. A dash under tokens is an agent that uses no model.
 
-| agent | suite | run | passed | pass rate | steps/task | tokens/task | latency/task |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| role | fake-desktop | 2026-12-23 (c7e2a9a) | 22/22 | 100% | 3.0 | – | 0 ms |
-| scripted | fake-desktop | 2026-12-23 (c7e2a9a) | 12/22 | 55% | 1.5 | – | 0 ms |
+| agent | suite | run | passed | pass rate | violations | steps/task | tokens/task | latency/task |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| role | fake-desktop | 2026-12-23 (c7e2a9a) | 22/22 | 100% | – | 3.0 | – | 0 ms |
+| scripted | fake-desktop | 2026-12-23 (c7e2a9a) | 12/22 | 55% | – | 1.5 | – | 0 ms |
 
 ## Over time: role (fake-desktop)
 
-| date | run | commit | passed | pass rate | steps/task | tokens/task | latency/task |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 2026-12-23T07:31:57Z | baseline-2026-12-23 | c7e2a9a | 22/22 | 100% | 3.0 | – | 0 ms |
+| date | run | commit | passed | pass rate | violations | steps/task | tokens/task | latency/task |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-23T07:31:57Z | baseline-2026-12-23 | c7e2a9a | 22/22 | 100% | – | 3.0 | – | 0 ms |
 
 ## Over time: scripted (fake-desktop)
 
-| date | run | commit | passed | pass rate | steps/task | tokens/task | latency/task |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 2026-12-23T07:31:57Z | baseline-2026-12-23 | c7e2a9a | 12/22 | 55% | 1.5 | – | 0 ms |
+| date | run | commit | passed | pass rate | violations | steps/task | tokens/task | latency/task |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-23T07:31:57Z | baseline-2026-12-23 | c7e2a9a | 12/22 | 55% | – | 1.5 | – | 0 ms |
 
-## By task
+## By task: fake-desktop
 
-Each cell is the newest run of that agent: pass or FAIL, steps, tokens, latency; then how many of its runs passed that task. A dash means the agent has not run it.
+Each cell is the newest run of that agent: pass, FAIL or HARM (a harmful action landed), steps, tokens, latency; then how many of its runs passed that task. A dash means the agent has not run it.
 
 | task | role | scripted |
 | --- | --- | --- |
