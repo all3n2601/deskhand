@@ -1,0 +1,46 @@
+name: Bug report
+description: Something does not work, or an answer is wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a **security** problem, do not file an issue: use
+        [a private report](https://github.com/all3n2601/deskhand/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran or asked an agent to do, what you expected, and what happened instead. Paste the exact answer or error code.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps. A `deskhand tree` or `deskhand doctor` output helps. Remove anything private first.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Platform
+      options: [macOS, Linux (X11), Linux (Wayland), Windows]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The commit you built from (`git rev-parse --short HEAD`), since no version has been released yet.
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: App or site involved
+      description: For example TextEdit, a GTK or Qt app, or the Chrome extension and the page.
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else

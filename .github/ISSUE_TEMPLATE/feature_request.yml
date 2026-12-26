@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest a change or a new capability.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do that deskhand does not let you do, or does badly?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like
+      description: How it could work. Say what it should refuse to do, since safety rules are part of the design.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you tried

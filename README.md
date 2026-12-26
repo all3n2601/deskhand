@@ -1,5 +1,10 @@
 <p align="center"><img src="docs/assets/hero.svg" alt="deskhand: computer use for AI agents. Verified writes, rules you set, a record you can check." width="100%"></p>
 
+<p align="center">
+  <a href="https://github.com/all3n2601/deskhand/actions/workflows/ci.yml"><img src="https://github.com/all3n2601/deskhand/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status on main"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+</p>
+
 A computer-use engine for AI agents. It lets an agent read and operate desktop apps (and, through a small extension, web pages in Chrome) the way a person would, with the rules set by **you** and a record of everything it did.
 
 It reads apps through the accessibility tree, not screenshots, so the agent presses *the Save button* instead of guessing at pixels. Writes are read back and checked. Policy, approvals, a stop key and an audit log sit between the agent and your machine, and the model cannot turn any of them off. It is a single Rust binary, `deskhand`, that speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so Claude Code, Codex, Cursor or any other MCP client can use it.
@@ -140,6 +145,10 @@ Live task check (21 December, on the build before the one-list change) on TextEd
 | [Migrating from deskhand-mcp](docs/migrating-from-deskhand-mcp.md) | old tool name to native tool |
 | [Focus](docs/focus.md) · [Replay](docs/replay.md) · [Recipes](docs/recipes.md) · [Plugins](docs/plugins.md) · [Eval](docs/eval.md) | the rest of the engine |
 | [Roadmap](docs/roadmap.md) · [PLAN](PLAN.md) · [CHANGELOG](CHANGELOG.md) · [Versioning](docs/versioning.md) | where it is going and what changed |
+
+## Contributing and support
+
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, how to open a pull request and what a change needs before it merges; please read the [Code of Conduct](CODE_OF_CONDUCT.md) too. Bugs and ideas go in [issues](https://github.com/all3n2601/deskhand/issues). A security problem goes through [a private report](SECURITY.md), never a public issue.
 
 ## Credits
 
