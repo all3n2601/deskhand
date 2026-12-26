@@ -62,11 +62,13 @@ export async function run(c) {
   await check("a dialog is answered only by its own id (a made-up id is refused and the dialog stays open)", async () => {
     await tool("press", { id: button("Notice later") });
     let d;
-    for (let i = 0; i < 20 && !d; i++) { await c.delay(100); const s = await tool("browser_dialog"); if (/is open/.test(s.text)) d = await openDialog(); }
+    // "no dialog is open" also contains "is open": match the answer that names a dialog, or the first poll (before the
+    // page's 50 ms timer has fired, as on a slow runner) is taken for the dialog
+    for (let i = 0; i < 50 && !d; i++) { await c.delay(100); const s = await tool("browser_dialog"); if (/dialog d\d+ is open/.test(s.text)) d = await openDialog(); }
     assert(d && d.message === "Delayed notice", "a dialog that opens by a timer was not seen");
     const bad = await tool("browser_handle_dialog", { dialog: "d99", accept: true });
     c.refused(bad, "not_found");
-    assert(/is open/.test((await tool("browser_dialog")).text), "the dialog was closed by a made-up id");
+    assert(/dialog d\d+ is open/.test((await tool("browser_dialog")).text), "the dialog was closed by a made-up id");
     await tool("browser_handle_dialog", { dialog: d.id, accept: true });
   });
   await check("page errors: an uncaught exception, a console error and a failed request are listed, newest last; a request's query string (a token) is cut off; a request that worked is not an error", async () => {
